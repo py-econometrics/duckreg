@@ -402,11 +402,14 @@ class _DuckCanonicalGLM(DuckReg):
 
     def compress_data(self):
         group_by_cols = ", ".join(self.covars)
-        second_moment = (
-            f", VAR_POP({self.outcome_var}) AS _duckreg_var_y"
-            if self.family == "poisson"
-            else ""
-        )
+        second_moment = ""
+        if self.family == "poisson":
+            # DuckDB identifiers are case-insensitive, including quoted names.
+            used_names = {name.casefold() for name in self.covars} | {"count", "sum_y"}
+            self._variance_column = "_duckreg_var_y"
+            while self._variance_column.casefold() in used_names:
+                self._variance_column += "_"
+            second_moment = f", VAR_POP({self.outcome_var}) AS {self._variance_column}"
         self.agg_query = f"""
         SELECT {group_by_cols}, COUNT(*) AS count,
                SUM({self.outcome_var}) AS sum_y{second_moment}
@@ -476,7 +479,7 @@ class _DuckCanonicalGLM(DuckReg):
             else:
                 mu = np.exp(np.clip(X @ self.point_estimate, -30, 30))
                 # Center the second moment to avoid subtracting large raw moments.
-                var_y = self.df_compressed["_duckreg_var_y"].to_numpy(dtype=float)
+                var_y = self.df_compressed[self._variance_column].to_numpy(dtype=float)
                 rss = totals * (var_y + (y_sum / totals - mu) ** 2)
             # Sum squared row residuals within cells, not squared cell residual sums.
             meat = X.T @ (rss[:, None] * X)

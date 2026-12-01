@@ -27,27 +27,31 @@ def _write_db(tmp_path, df, table="data"):
 
 
 @pytest.mark.parametrize(
-    ("estimator", "first_cell", "second_cell", "expected_hc0"),
+    ("estimator", "covariate", "first_cell", "second_cell", "expected_hc0"),
     [
-        (DuckLogisticRegression, [0, 0, 1, 1], [0, 0, 1, 1], [[1, -1], [-1, 2]]),
-        (
-            DuckPoissonRegression,
-            [0, 0, 2, 2],
-            [1, 1, 1, 1],
-            [[0.25, -0.25], [-0.25, 0.25]],
-        ),
+        (DuckLogisticRegression, "x", [0, 0, 1, 1], [0, 0, 1, 1], [[1, -1], [-1, 2]]),
+        *[
+            (
+                DuckPoissonRegression,
+                name,
+                [0, 0, 2, 2],
+                [1, 1, 1, 1],
+                [[0.25, -0.25], [-0.25, 0.25]],
+            )
+            for name in ("x", "_duckreg_var_y", "_DUCKREG_VAR_Y")
+        ],
     ],
-    ids=["logistic", "poisson"],
+    ids=["logistic", "poisson", "poisson-alias", "poisson-casefold-alias"],
 )
 def test_canonical_glm_hc0_retains_within_cell_variation(
-    tmp_path, estimator, first_cell, second_cell, expected_hc0
+    tmp_path, estimator, covariate, first_cell, second_cell, expected_hc0
 ):
     # Both cells have zero summed score, but individual scores need not be zero.
-    df = pd.DataFrame({"y": first_cell + second_cell, "x": [0] * 4 + [1] * 4})
+    df = pd.DataFrame({"y": first_cell + second_cell, covariate: [0] * 4 + [1] * 4})
     model = estimator(
         db_name=_write_db(tmp_path, df),
         table_name="data",
-        formula="y ~ x",
+        formula=f"y ~ {covariate}",
         seed=123,
         method="irls",
         n_bootstraps=0,
