@@ -675,7 +675,7 @@ class _DBCanonicalGLM(DBReg):
         return t.group_by(self.covars).aggregate(
             count=t.count(),
             sum_y=t[self.outcome_var].sum(),
-            sum_y_sq=_pow2(t[self.outcome_var]).sum(),
+            var_y=t[self.outcome_var].cast("float64").var(how="pop"),
         )
 
     def compress_data(self):
@@ -741,8 +741,9 @@ class _DBCanonicalGLM(DBReg):
             # X is constant within a cell, so the per-observation meat is
             # X_g X_g' * sum_i (y_i - mu_g)^2. Squaring each cell's summed
             # score instead treats cells as clusters.
-            y_sq_sum = self.df_compressed["sum_y_sq"].values.astype(float)
-            sq_resid = y_sq_sum - 2 * mu * y_sum + totals * mu**2
+            # Center at the cell mean to retain small differences between large counts.
+            var_y = self.df_compressed["var_y"].to_numpy(dtype=float)
+            sq_resid = totals * (var_y + (y_sum / totals - mu) ** 2)
             meat = X.T @ (sq_resid[:, None] * X)
             self.vcov = bread @ meat @ bread
         return self.vcov

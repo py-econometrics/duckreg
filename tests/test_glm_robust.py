@@ -64,3 +64,43 @@ def test_robust_vcov_matches_per_observation_sandwich(tmp_path, cls, family, for
     expected = _hc0_uncompressed(df, model.covars, model.point_estimate, family)
     np.testing.assert_allclose(vcov, expected, rtol=1e-8)
     assert np.all(np.sqrt(np.diag(vcov)) > 0)
+
+
+@pytest.mark.parametrize(
+    "cls,family,y",
+    [
+        (DuckLogisticRegression, "logistic", [True, False, True, False]),
+        (DBLogisticRegression, "logistic", [True, False, True, False]),
+        (
+            DuckPoissonRegression,
+            "poisson",
+            np.array([100000000, 100000002, 100000500, 100000502], dtype="int32"),
+        ),
+        (
+            DBPoissonRegression,
+            "poisson",
+            np.array([100000000, 100000002, 100000500, 100000502], dtype="int32"),
+        ),
+        (
+            DBPoissonRegression,
+            "poisson",
+            np.array([50000, 50002, 50500, 50502], dtype="int32"),
+        ),
+    ],
+)
+def test_boolean_outcomes_and_large_counts(cls, family, y):
+    df = pd.DataFrame({"x": [0, 0, 1, 1], "y": y})
+    con = ibis.duckdb.connect()
+    con.create_table("data", df)
+    model = cls(
+        db_name=None,
+        connection=con,
+        table_name="data",
+        formula="y ~ x",
+        seed=1,
+        method="irls",
+        n_bootstraps=0,
+    )
+    model.fit()
+    expected = _hc0_uncompressed(df, model.covars, model.point_estimate, family)
+    np.testing.assert_allclose(model.fit_vcov(robust=True), expected, rtol=2e-6)
