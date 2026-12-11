@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from typing import Union
 from tqdm import tqdm
-from .duckreg import DuckReg, wls
+from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 
 ################################################################################
 
@@ -53,66 +53,29 @@ class DuckRegression(DuckReg):
         pass
 
     def compress_data(self):
-        # Pre-compute expressions once to avoid repeated string operations
-        group_by_cols = ", ".join(self.strata_cols)
-
-        # Build aggregation expressions more efficiently
-        agg_parts = ["COUNT(*) as count"]
-        sum_expressions = []
-        sum_sq_expressions = []
-
-        for var in self.outcome_vars:
-            sum_expr = f"SUM({var}) as sum_{var}"
-            sum_sq_expr = f"SUM(POW({var}, 2)) as sum_{var}_sq"
-            sum_expressions.append(sum_expr)
-            sum_sq_expressions.append(sum_sq_expr)
-
-        # Single join operation instead of multiple concatenations
-        all_agg_expressions = ", ".join(
-            agg_parts + sum_expressions + sum_sq_expressions
-        )
-
+        groups = ", ".join(self.strata_cols)
+        sums = [f"SUM({name}) AS sum_{name}" for name in self.outcome_vars]
+        squares = [f"SUM(POW({name}, 2)) AS sum_{name}_sq" for name in self.outcome_vars]
         self.agg_query = f"""
-        SELECT {group_by_cols}, {all_agg_expressions}
+        SELECT {groups}, COUNT(*) AS count, {", ".join(sums + squares)}
         FROM {self.table_name}
-        GROUP BY {group_by_cols}
+        GROUP BY {groups}
         """
-
         self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
-
-        # Pre-compute column lists
-        sum_cols = [f"sum_{var}" for var in self.outcome_vars]
-        sum_sq_cols = [f"sum_{var}_sq" for var in self.outcome_vars]
-
-        self.df_compressed.columns = (
-            self.strata_cols + ["count"] + sum_cols + sum_sq_cols
-        )
-
-        # Single eval operation for all means
-        mean_expressions = [
-            f"mean_{var} = sum_{var}/count" for var in self.outcome_vars
+        # DuckDB resolves names case-insensitively. Pandas needs the formula's spelling.
+        self.df_compressed.columns = [
+            *self.strata_cols, "count",
+            *(f"sum_{name}" for name in self.outcome_vars),
+            *(f"sum_{name}_sq" for name in self.outcome_vars),
         ]
-        if mean_expressions:
-            self.df_compressed.eval("\n".join(mean_expressions), inplace=True)
+        _add_outcome_means(self.df_compressed, self.outcome_vars)
 
-    def collect_data(self, data: pd.DataFrame) -> pd.DataFrame:
-        y = data.filter(
-            regex=f"mean_{'(' + '|'.join(self.outcome_vars) + ')'}", axis=1
-        ).values
-        X = data[self.covars].values
-        n = data["count"].values
-
-        # y and X need to be two-dimensional for the shared WLS helper.
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        X = np.c_[np.ones(X.shape[0]), X]
-
-        return y, X, n
+    def collect_data(self, data: pd.DataFrame):
+        return _linear_data(data, self.outcome_vars, self.covars)
 
     def estimate(self):
-        y, X, n = self.collect_data(data=self.df_compressed)
-        betahat = wls(X, y, n).flatten()
-        return betahat
+        y, X, n = self.collect_data(self.df_compressed)
+        return wls(X, y, n).flatten()
 
     def fit_vcov(self):
         """compressed estimation of the heteroskedasticity-robust variance covariance matrix"""
@@ -146,15 +109,14 @@ class DuckRegression(DuckReg):
             total_rows = self.conn.execute(
                 f"SELECT COUNT(DISTINCT {self.rowid_col}) FROM {self.table_name}"
             ).fetchone()[0]
-            # unique_rows = total_rows
-            unique_groups = np.arange(total_rows)  # Add this line
+            unique_groups = np.arange(total_rows)
             self.bootstrap_query = f"""
             SELECT {", ".join(self.strata_cols)}, {", ".join(["COUNT(*) as count"] + [f"SUM({var}) as sum_{var}" for var in self.outcome_vars])}
             FROM {self.table_name}
             GROUP BY {", ".join(self.strata_cols)}
             """
         else:
-            # Cluster bootstrap - FIX
+            # Cluster bootstrap
             unique_groups = self.conn.execute(
                 f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
             ).fetchall()
@@ -194,20 +156,11 @@ class DuckRegression(DuckReg):
                 + ["count"]
                 + [f"sum_{var}" for var in self.outcome_vars]
             )
-            create_means = "\n".join(
-                [f"mean_{var} = sum_{var}/count" for var in self.outcome_vars]
-            )
-            df_boot.eval(create_means, inplace=True)
-
-            y, X, n = self.collect_data(data=df_boot)
-
+            _add_outcome_means(df_boot, self.outcome_vars)
+            y, X, n = self.collect_data(df_boot)
             boot_coefs[b, :] = wls(X, y, n).flatten()
 
-            # else np.diag() fails if input is not at least 1-dim
-            vcov = np.cov(boot_coefs.T)
-            vcov = np.expand_dims(vcov, axis=0) if vcov.ndim == 0 else vcov
-
-        return vcov
+        return np.atleast_2d(np.cov(boot_coefs.T))
 
     def summary(self):
         if self.n_bootstraps > 0 or (hasattr(self, "se") and self.se == "hc1"):

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-from .duckreg import DuckReg, wls
+from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 from .estimators import (
     X_MIN_PILOT,
     _add_intercept,
@@ -118,21 +118,10 @@ class DBRegression(DBReg):
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
-        for var in self.outcome_vars:
-            self.df_compressed[f"mean_{var}"] = (
-                self.df_compressed[f"sum_{var}"] / self.df_compressed["count"]
-            )
+        _add_outcome_means(self.df_compressed, self.outcome_vars)
 
     def collect_data(self, data: pd.DataFrame):
-        y = data.filter(
-            regex=f"mean_{'(' + '|'.join(self.outcome_vars) + ')'}", axis=1
-        ).values
-        X = data[self.covars].values
-        n = data["count"].values
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        X = np.c_[np.ones(X.shape[0]), X]
-        return y, X, n
+        return _linear_data(data, self.outcome_vars, self.covars)
 
     def estimate(self):
         y, X, n = self.collect_data(self.df_compressed)
@@ -161,8 +150,7 @@ class DBRegression(DBReg):
             for b in tqdm(range(self.n_bootstraps)):
                 idx = self.rng.choice(len(source), size=len(source), replace=True)
                 boot = source.iloc[idx].groupby(self.strata_cols, as_index=False).sum(numeric_only=True)
-                for var in self.outcome_vars:
-                    boot[f"mean_{var}"] = boot[f"sum_{var}"] / boot["count"]
+                _add_outcome_means(boot, self.outcome_vars)
                 y, X, n = self.collect_data(boot)
                 boot_coefs[b, :] = wls(X, y, n).flatten()
         else:
@@ -179,8 +167,7 @@ class DBRegression(DBReg):
                     boot[f"sum_{var}"] = boot[f"sum_{var}"] * boot["mult"]
                     boot[f"sum_{var}_sq"] = boot[f"sum_{var}_sq"] * boot["mult"]
                 boot = boot.groupby(self.strata_cols, as_index=False).sum(numeric_only=True)
-                for var in self.outcome_vars:
-                    boot[f"mean_{var}"] = boot[f"sum_{var}"] / boot["count"]
+                _add_outcome_means(boot, self.outcome_vars)
                 y, X, n = self.collect_data(boot)
                 boot_coefs[b, :] = wls(X, y, n).flatten()
         vcov = np.cov(boot_coefs.T)
