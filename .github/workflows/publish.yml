@@ -3,20 +3,30 @@ name: Build distributions and publish to PyPI
 on:
   pull_request:
     branches: [master]
-  release:
-    types: [published]
+  push:
+    branches: [master]
 
 permissions:
   contents: read
 
 jobs:
+  # PRs run ci.yml directly. On master, wait for the same test matrix before uploading.
+  test:
+    if: github.event_name == 'push' && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
   build:
-    if: github.event_name == 'pull_request' || (github.repository == 'py-econometrics/duckreg' && !github.event.release.prerelease && !github.event.release.draft)
+    if: github.event_name == 'pull_request' || (!github.event.created && !github.event.deleted && !github.event.forced)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merged_bump: ${{ steps.merge.outputs.merged }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -24,29 +34,41 @@ jobs:
           version: "0.13.10"
           python-version: "3.12"
 
-      - name: Verify release tag and source
-        if: github.event_name == 'release'
+      - name: Compare package versions
+        id: version
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          git merge-base --is-ancestor HEAD origin/master
           uv run --no-project python - <<'PY'
           import os
-          from pathlib import Path
           import re
+          import subprocess
           import tomllib
 
-          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
-          tag = os.environ["RELEASE_TAG"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or tag != f"v{version}":
-              raise SystemExit("The release tag must be vX.Y.Z and match project.version.")
+          def version_at(ref):
+              source = subprocess.check_output(["git", "show", f"{ref}:pyproject.toml"], text=True)
+              version = tomllib.loads(source)["project"]["version"]
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                  raise SystemExit(f"Expected project.version in X.Y.Z format, got {version!r}")
+              return tuple(map(int, version.split(".")))
+
+          previous = version_at(os.environ["BASE_SHA"])
+          current = version_at("HEAD")
+          if current < previous:
+              raise SystemExit("project.version cannot decrease.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"bumped={str(current > previous).lower()}", file=output)
           PY
 
-      - name: Test the release commit
-        if: github.event_name == 'release'
+      - name: Check that a merged pull request introduced the version bump
+        id: merge
+        if: github.event_name == 'push' && steps.version.outputs.bumped == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          uv sync --locked --no-dev --extra test
-          uv run --no-sync pytest
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq 'any(.[]; .merged_at != null and .base.ref == "master" and .merge_commit_sha == env.GITHUB_SHA) | "merged=\(.)"' \
+            >> "$GITHUB_OUTPUT"
 
       - name: Build and validate the wheel and source distribution
         run: |
@@ -60,8 +82,12 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release' && github.repository == 'py-econometrics/duckreg' && !github.event.release.prerelease && !github.event.release.draft
-    needs: build
+    needs: [test, build]
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'py-econometrics/duckreg' &&
+      github.ref == 'refs/heads/master' &&
+      needs.build.outputs.merged_bump == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
