@@ -60,7 +60,10 @@ class _CompressedDML:
 
     def bootstrap(self):
         """Resample strata by their multiplicities, keeping their moments fixed."""
-        xtx, xty = self.collect_data()
+        # GROUP BY has no guaranteed order. Associate each RNG position with
+        # the same stratum regardless of the backend's scan order.
+        ordered = self.df_compressed.sort_values(self.discrete_covars)
+        xtx, xty = self.collect_data(ordered)
         groups = len(xtx)
         estimates = np.empty((self.n_bootstraps, len(self.treatment_vars)))
         for b in tqdm(range(self.n_bootstraps), desc="Bootstrapping"):

@@ -76,9 +76,9 @@ def test_dml_bootstrap_matches_resampling_individual_strata(tmp_path, estimator)
     )
     model.fit()
 
-    # Use exactly the database's group order when replaying the draws.
+    # Replay the seeded draws on the original observations in stratum order.
     residuals = []
-    for town in model.df_compressed["town_id"]:
+    for town in sorted(df["town_id"].unique()):
         rows = df.loc[df["town_id"] == town, ["X1", "X2", "Y"]].to_numpy()
         residuals.append((rows - rows.mean(axis=0)) * len(rows) / (len(rows) - 1))
     estimates = []

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
+from ._bootstrap import _event_bootstrap, _ols_bootstrap, _panel_bootstrap
 from ._dml import _CompressedDML
 from ._panel import _event_estimates, _mundlak_columns
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
@@ -99,70 +99,7 @@ class DuckRegression(DuckReg):
 
     def bootstrap(self):
         self.se = "bootstrap"
-        boot_coefs = np.zeros(
-            (
-                self.n_bootstraps,
-                (len(self.strata_cols) + 1) * len(self.outcome_vars),
-            )
-        )
-
-        if not self.cluster_col:
-            # IID bootstrap
-            total_rows = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.rowid_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            unique_groups = np.arange(total_rows)
-            self.bootstrap_query = f"""
-            SELECT {", ".join(self.strata_cols)}, {", ".join(["COUNT(*) as count"] + [f"SUM({var}) as sum_{var}" for var in self.outcome_vars])}
-            FROM {self.table_name}
-            GROUP BY {", ".join(self.strata_cols)}
-            """
-        else:
-            # Cluster bootstrap
-            unique_groups = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_groups = [group[0] for group in unique_groups]
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT {", ".join(self.strata_cols)}, {self.cluster_col},
-                    COUNT(*) as count,
-                    {", ".join([f"SUM({var}) as sum_{var}" for var in self.outcome_vars])}
-                FROM {self.table_name}
-                GROUP BY {", ".join(self.strata_cols)}, {self.cluster_col}
-            )
-            SELECT {", ".join(self.strata_cols)},
-                SUM(gd.count * r.mult) as count,
-                {", ".join([f"SUM(gd.sum_{var} * r.mult) as sum_{var}" for var in self.outcome_vars])}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY {", ".join(self.strata_cols)}
-            """
-
-        for b in tqdm(range(self.n_bootstraps)):
-            resampled_rows = self.rng.choice(
-                unique_groups, size=len(unique_groups), replace=True
-            )
-            df_boot = pd.DataFrame(
-                self.conn.execute(
-                    self.bootstrap_query, [resampled_rows.tolist()]
-                ).fetchall()
-            )
-            df_boot.columns = (
-                self.strata_cols
-                + ["count"]
-                + [f"sum_{var}" for var in self.outcome_vars]
-            )
-            _add_outcome_means(df_boot, self.outcome_vars)
-            y, X, n = self.collect_data(df_boot)
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-        return np.atleast_2d(np.cov(boot_coefs.T))
+        return _ols_bootstrap(self)
 
     def summary(self):
         if self.n_bootstraps > 0 or (hasattr(self, "se") and self.se == "hc1"):
@@ -730,43 +667,27 @@ class DuckMundlak(DuckReg):
         self.cluster_col = cluster_col
 
     def prepare_data(self):
-        # Step 1: Compute unit averages
-        self.unit_avg_query = f"""
-        CREATE TEMP TABLE unit_avgs AS
-        SELECT {self.unit_col},
-               {", ".join([f"AVG({cov}) AS avg_{cov}_unit" for cov in self.covariates])}
-        FROM {self.table_name}
-        GROUP BY {self.unit_col}
-        """
-        self.conn.execute(self.unit_avg_query)
-
-        # Step 2: Compute time averages (only if time_col is provided)
-        if self.time_col is not None:
-            self.time_avg_query = f"""
-            CREATE TEMP TABLE time_avgs AS
-            SELECT {self.time_col},
-                   {", ".join([f"AVG({cov}) AS avg_{cov}_time" for cov in self.covariates])}
-            FROM {self.table_name}
-            GROUP BY {self.time_col}
-            """
-            self.conn.execute(self.time_avg_query)
-
-        # Step 3: Create the design matrix
+        # Only the point estimate uses full-sample means. Keep them local
+        # to this query so that multiple fits can share one connection.
+        means = []
+        joins = []
+        columns = [f"t.{name}" for name in [self.outcome_var, *self.covariates]]
+        for kind, key in [("unit", self.unit_col), ("time", self.time_col)]:
+            if key is None:
+                continue
+            averages = [f"AVG({x}) AS avg_{x}_{kind}" for x in self.covariates]
+            means.append(
+                f"{kind}_avgs AS (SELECT {key}, {', '.join(averages)} "
+                f"FROM {self.table_name} GROUP BY {key})"
+            )
+            joins.append(f"JOIN {kind}_avgs ON t.{key} = {kind}_avgs.{key}")
+            columns.extend(f"{kind}_avgs.avg_{x}_{kind}" for x in self.covariates)
         self.design_matrix_query = f"""
-        CREATE TEMP TABLE design_matrix AS
-        SELECT
-            t.{self.unit_col},
-            {f"t.{self.time_col}," if self.time_col is not None else ""}
-            {f"t.{self.cluster_col}," if self.cluster_col and self.cluster_col != self.unit_col else ""}
-            t.{self.outcome_var},
-            {", ".join([f"t.{cov}" for cov in self.covariates])},
-            {", ".join([f"u.avg_{cov}_unit" for cov in self.covariates])}
-            {", " + ", ".join([f"tm.avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
+        WITH {", ".join(means)}
+        SELECT {", ".join(columns)}
         FROM {self.table_name} t
-        JOIN unit_avgs u ON t.{self.unit_col} = u.{self.unit_col}
-        {f"JOIN time_avgs tm ON t.{self.time_col} = tm.{self.time_col}" if self.time_col is not None else ""}
+        {" ".join(joins)}
         """
-        self.conn.execute(self.design_matrix_query)
 
     @property
     def rhs(self) -> list[str]:
@@ -776,7 +697,7 @@ class DuckMundlak(DuckReg):
         columns = ", ".join(self.rhs)
         self.compress_query = f"""
         SELECT {columns}, COUNT(*) AS count, SUM({self.outcome_var}) AS sum_{self.outcome_var}
-        FROM design_matrix
+        FROM ({self.design_matrix_query}) AS design_matrix
         GROUP BY {columns}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
@@ -790,70 +711,7 @@ class DuckMundlak(DuckReg):
         return wls(X, y, n)
 
     def bootstrap(self):
-        columns = ", ".join(self.rhs)
-        boot_coefs = np.zeros((self.n_bootstraps, len(self.rhs) + 1))
-
-        if self.cluster_col is None:
-            # IID bootstrap
-            total_units = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.unit_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            self.bootstrap_query = f"""
-            SELECT
-                {columns},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM design_matrix
-            GROUP BY {columns}
-            """
-            total_samples = total_units
-        else:
-            # Cluster bootstrap
-            unique_clusters = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_clusters = [c[0] for c in unique_clusters]
-
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT
-                    {columns},
-                    {self.cluster_col},
-                    COUNT(*) as count,
-                    SUM({self.outcome_var}) as sum_{self.outcome_var}
-                FROM design_matrix
-                GROUP BY {columns},
-                         {self.cluster_col}
-            )
-            SELECT
-                {columns},
-                SUM(gd.count * r.mult) as count,
-                SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY {columns}
-            """
-            total_samples = unique_clusters
-
-        for b in tqdm(range(self.n_bootstraps)):
-            resampled_samples = self.rng.choice(
-                total_samples, size=len(total_samples), replace=True
-            )
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_samples.tolist()]
-            ).fetchdf()
-            _add_outcome_means(df_boot, [self.outcome_var])
-
-            y, X, n = self.collect_data(data=df_boot)
-
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-        return np.cov(boot_coefs.T)
+        return _panel_bootstrap(self, self.covariates)
 
 
 ################################################################################
@@ -888,7 +746,7 @@ class DuckMundlakEventStudy(DuckReg):
         self.post_treatment_dummies = None
         self.transformed_query = None
         self.compression_query = None
-        self.cluster_col = cluster_col
+        self.cluster_col = cluster_col or unit_col
         self.pre_treat_interactions = pre_treat_interactions
 
     @staticmethod
@@ -1025,60 +883,10 @@ class DuckMundlakEventStudy(DuckReg):
         return self._event_study_from_compressed(self.df_compressed)
 
     def bootstrap(self):
-        # list all clusters
-        unique_clusters = self.conn.execute(
-            f"{self.design_matrix_cte} SELECT DISTINCT {self.cluster_col} FROM transformed_panel_data"
-        ).fetchall()
-        unique_clusters = [c[0] for c in unique_clusters]
-
-        boot_coefs = {str(cohort): [] for cohort in self.cohorts}
-
-        rhs_clause = ", ".join(self.rhs_cols)
-
-        self.bootstrap_query = f"""
-        {self.design_matrix_cte},
-        resampled AS (
-            SELECT cluster_id, COUNT(*) as mult
-            FROM (SELECT unnest(?) as cluster_id)
-            GROUP BY cluster_id
-        ),
-        grouped_data AS (
-            SELECT
-                {rhs_clause}, {self.cluster_col},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM transformed_panel_data
-            GROUP BY {rhs_clause}, {self.cluster_col}
+        table = self.backend.sql(
+            f"{self.design_matrix_cte} SELECT * FROM transformed_panel_data"
         )
-        SELECT
-            {rhs_clause},
-            SUM(gd.count * r.mult) as count,
-            SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-        FROM grouped_data gd
-        JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-        GROUP BY {rhs_clause}
-        """
-
-        # bootstrap loop
-        for _ in tqdm(range(self.n_bootstraps)):
-            resampled_clusters = self.rng.choice(
-                unique_clusters, size=len(unique_clusters), replace=True
-            )
-
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_clusters.tolist()]
-            ).fetchdf()
-
-            _add_outcome_means(df_boot, [self.outcome_var])
-
-            for c, event_study_coefs in self._event_study_from_compressed(df_boot).items():
-                boot_coefs[c].append(event_study_coefs.values.flatten())
-
-        # Calculate the covariance matrix for each cohort
-        bootstrap_cov_matrix = {
-            cohort: np.cov(np.array(coefs).T) for cohort, coefs in boot_coefs.items()
-        }
-        return bootstrap_cov_matrix
+        return _event_bootstrap(self, table)
 
     def summary(self) -> dict:
         """Summary of event study regression (overrides the parent class method)
@@ -1129,47 +937,24 @@ class DuckDoubleDemeaning(DuckReg):
         self.cluster_col = cluster_col
 
     def prepare_data(self):
-        # Compute overall mean
-        self.overall_mean_query = f"""
-        CREATE TEMP TABLE overall_mean AS
-        SELECT AVG({self.treatment_var}) AS mean_{self.treatment_var}
-        FROM {self.table_name}
-        """
-        self.conn.execute(self.overall_mean_query)
-
-        # Compute unit means
-        self.unit_mean_query = f"""
-        CREATE TEMP TABLE unit_means AS
-        SELECT {self.unit_col}, AVG({self.treatment_var}) AS mean_{self.treatment_var}_unit
-        FROM {self.table_name}
-        GROUP BY {self.unit_col}
-        """
-        self.conn.execute(self.unit_mean_query)
-
-        # Compute time means
-        self.time_mean_query = f"""
-        CREATE TEMP TABLE time_means AS
-        SELECT {self.time_col}, AVG({self.treatment_var}) AS mean_{self.treatment_var}_time
-        FROM {self.table_name}
-        GROUP BY {self.time_col}
-        """
-        self.conn.execute(self.time_mean_query)
-
-        # Create double-demeaned variables
+        x = self.treatment_var
         self.double_demean_query = f"""
-        CREATE TEMP TABLE double_demeaned AS
-        SELECT
-            t.{self.unit_col},
-            t.{self.time_col},
-            {f"t.{self.cluster_col}," if self.cluster_col and self.cluster_col != self.unit_col else ""}
-            t.{self.outcome_var},
-            t.{self.treatment_var} - um.mean_{self.treatment_var}_unit - tm.mean_{self.treatment_var}_time + om.mean_{self.treatment_var} AS ddot_{self.treatment_var}
+        WITH unit_means AS (
+            SELECT {self.unit_col}, AVG({x}) AS unit_mean
+            FROM {self.table_name} GROUP BY {self.unit_col}
+        ), time_means AS (
+            SELECT {self.time_col}, AVG({x}) AS time_mean
+            FROM {self.table_name} GROUP BY {self.time_col}
+        ), overall AS (
+            SELECT AVG({x}) AS grand_mean FROM {self.table_name}
+        )
+        SELECT t.{self.outcome_var},
+               t.{x} - u.unit_mean - p.time_mean + o.grand_mean AS ddot_{x}
         FROM {self.table_name} t
-        JOIN unit_means um ON t.{self.unit_col} = um.{self.unit_col}
-        JOIN time_means tm ON t.{self.time_col} = tm.{self.time_col}
-        CROSS JOIN overall_mean om
+        JOIN unit_means u ON t.{self.unit_col} = u.{self.unit_col}
+        JOIN time_means p ON t.{self.time_col} = p.{self.time_col}
+        CROSS JOIN overall o
         """
-        self.conn.execute(self.double_demean_query)
 
     def compress_data(self):
         self.compress_query = f"""
@@ -1177,7 +962,7 @@ class DuckDoubleDemeaning(DuckReg):
             ddot_{self.treatment_var},
             COUNT(*) as count,
             SUM({self.outcome_var}) as sum_{self.outcome_var}
-        FROM double_demeaned
+        FROM ({self.double_demean_query}) AS double_demeaned
         GROUP BY ddot_{self.treatment_var}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
@@ -1191,70 +976,4 @@ class DuckDoubleDemeaning(DuckReg):
         return wls(X, y, n)
 
     def bootstrap(self):
-        boot_coefs = np.zeros((self.n_bootstraps, 2))  # Intercept and treatment effect
-
-        if self.cluster_col is None:
-            total_units = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.unit_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            self.bootstrap_query = f"""
-            SELECT
-                ddot_{self.treatment_var},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM double_demeaned
-            WHERE {self.unit_col} IN (SELECT unnest((?)))
-            GROUP BY ddot_{self.treatment_var}
-            """
-        else:
-            unique_clusters = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_clusters = [c[0] for c in unique_clusters]
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT
-                    ddot_{self.treatment_var}, {self.cluster_col},
-                    COUNT(*) as count,
-                    SUM({self.outcome_var}) as sum_{self.outcome_var}
-                FROM double_demeaned
-                GROUP BY ddot_{self.treatment_var}, {self.cluster_col}
-            )
-            SELECT
-                ddot_{self.treatment_var},
-                SUM(gd.count * r.mult) as count,
-                SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY ddot_{self.treatment_var}
-            """
-
-        for b in tqdm(range(self.n_bootstraps)):
-            if self.cluster_col is None:
-                resampled_units = self.rng.choice(
-                    total_units, size=total_units, replace=True
-                )
-            else:
-                resampled_clusters = self.rng.choice(
-                    unique_clusters, size=len(unique_clusters), replace=True
-                )
-                resampled_units = resampled_clusters
-
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_units.tolist()]
-            ).fetchdf()
-            _add_outcome_means(df_boot, [self.outcome_var])
-
-            y, X, n = self.collect_data(data=df_boot)
-
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-        return np.cov(boot_coefs.T)
-
-
-################################################################################
+        return _panel_bootstrap(self, [self.treatment_var], demean=True)

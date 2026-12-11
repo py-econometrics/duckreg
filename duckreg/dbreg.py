@@ -14,8 +14,8 @@ from typing import Any
 import ibis
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
+from ._bootstrap import _event_bootstrap, _ols_bootstrap, _panel_bootstrap
 from ._dml import _CompressedDML
 from ._panel import _event_estimates, _mundlak_columns
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
@@ -137,36 +137,8 @@ class DBRegression(DBReg):
         self.vcov = n_nk * (bread @ meat @ bread)
 
     def bootstrap(self):
-        boot_coefs = np.zeros(
-            (self.n_bootstraps, (len(self.strata_cols) + 1) * len(self.outcome_vars))
-        )
-        if not self.cluster_col:
-            source = self.df_compressed
-            for b in tqdm(range(self.n_bootstraps)):
-                idx = self.rng.choice(len(source), size=len(source), replace=True)
-                boot = source.iloc[idx].groupby(self.strata_cols, as_index=False).sum(numeric_only=True)
-                _add_outcome_means(boot, self.outcome_vars)
-                y, X, n = self.collect_data(boot)
-                boot_coefs[b, :] = wls(X, y, n).flatten()
-        else:
-            grouped = self.execute_expr(self.compression_expr(include_cluster=True))
-            clusters = self.execute_expr(
-                self.table_expr().select(self.cluster_col)
-            )[self.cluster_col].drop_duplicates().to_numpy()
-            for b in tqdm(range(self.n_bootstraps)):
-                sampled = pd.Series(self.rng.choice(clusters, size=len(clusters), replace=True))
-                mult = sampled.value_counts().rename_axis(self.cluster_col).reset_index(name="mult")
-                boot = grouped.merge(mult, on=self.cluster_col)
-                boot["count"] = boot["count"] * boot["mult"]
-                for var in self.outcome_vars:
-                    boot[f"sum_{var}"] = boot[f"sum_{var}"] * boot["mult"]
-                    boot[f"sum_{var}_sq"] = boot[f"sum_{var}_sq"] * boot["mult"]
-                boot = boot.groupby(self.strata_cols, as_index=False).sum(numeric_only=True)
-                _add_outcome_means(boot, self.outcome_vars)
-                y, X, n = self.collect_data(boot)
-                boot_coefs[b, :] = wls(X, y, n).flatten()
-        vcov = np.cov(boot_coefs.T)
-        return np.expand_dims(vcov, axis=0) if vcov.ndim == 0 else vcov
+        self.se = "bootstrap"
+        return _ols_bootstrap(self)
 
     def summary(self):
         if self.n_bootstraps > 0 or (hasattr(self, "se") and self.se == "hc1"):
@@ -263,29 +235,7 @@ class DBMundlak(DBReg):
         return wls(X, y, n)
 
     def bootstrap(self):
-        if self.cluster_col is not None:
-            grouped = self.execute_expr(
-                self.design_matrix.group_by(self.rhs + [self.cluster_col]).aggregate(
-                    count=self.design_matrix.count(),
-                    **{f"sum_{self.outcome_var}": self.design_matrix[self.outcome_var].sum()},
-                )
-            )
-            clusters = self.execute_expr(
-                self.table_expr().select(self.cluster_col)
-            )[self.cluster_col].drop_duplicates().to_numpy()
-            boot_coefs = np.zeros((self.n_bootstraps, len(self.rhs) + 1))
-            for b in tqdm(range(self.n_bootstraps)):
-                sampled = pd.Series(self.rng.choice(clusters, size=len(clusters), replace=True))
-                mult = sampled.value_counts().rename_axis(self.cluster_col).reset_index(name="mult")
-                boot = grouped.merge(mult, on=self.cluster_col)
-                boot["count"] *= boot["mult"]
-                boot[f"sum_{self.outcome_var}"] *= boot["mult"]
-                boot = boot.groupby(self.rhs, as_index=False).sum(numeric_only=True)
-                _add_outcome_means(boot, [self.outcome_var])
-                y, X, n = self.collect_data(boot)
-                boot_coefs[b, :] = wls(X, y, n).flatten()
-            return np.cov(boot_coefs.T)
-        raise NotImplementedError("IID bootstrap for DBMundlak is not implemented yet")
+        return _panel_bootstrap(self, self.covariates)
 
 
 class DBDoubleDemeaning(DBReg):
@@ -354,7 +304,7 @@ class DBDoubleDemeaning(DBReg):
         return wls(X, y, n)
 
     def bootstrap(self):
-        raise NotImplementedError("Bootstrap for DBDoubleDemeaning is not implemented yet")
+        return _panel_bootstrap(self, [self.treatment_var], demean=True)
 
 
 class DBMundlakEventStudy(DBReg):
@@ -379,7 +329,7 @@ class DBMundlakEventStudy(DBReg):
         self.treatment_col = treatment_col
         self.unit_col = unit_col
         self.time_col = time_col
-        self.cluster_col = cluster_col
+        self.cluster_col = cluster_col or unit_col
         self.pre_treat_interactions = pre_treat_interactions
 
     @staticmethod
@@ -482,24 +432,7 @@ class DBMundlakEventStudy(DBReg):
         return self._event_study_from_compressed(self.df_compressed)
 
     def bootstrap(self):
-        grouped = self.execute_expr(self.compression_expr(include_cluster=True))
-        clusters = self.execute_expr(self.design_matrix.select(self.cluster_col))[
-            self.cluster_col
-        ].drop_duplicates().to_numpy()
-        boot_coefs = {str(cohort): [] for cohort in self.cohorts}
-        for _ in tqdm(range(self.n_bootstraps)):
-            sampled = pd.Series(self.rng.choice(clusters, size=len(clusters), replace=True))
-            mult = sampled.value_counts().rename_axis(self.cluster_col).reset_index(name="mult")
-            boot = grouped.merge(mult, on=self.cluster_col)
-            boot["count"] *= boot["mult"]
-            boot[f"sum_{self.outcome_var}"] *= boot["mult"]
-            boot = boot.groupby(self.rhs_cols, as_index=False).sum(numeric_only=True)
-            _add_outcome_means(boot, [self.outcome_var])
-            for cohort, coefs in self._event_study_from_compressed(boot).items():
-                boot_coefs[cohort].append(coefs.values.flatten())
-        return {
-            cohort: np.cov(np.array(coefs).T) for cohort, coefs in boot_coefs.items()
-        }
+        return _event_bootstrap(self, self.design_matrix)
 
     def summary(self) -> dict:
         if self.n_bootstraps > 0:
