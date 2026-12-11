@@ -31,3 +31,21 @@ jobs:
 
     - name: Run tests
       run: uv run --no-sync pytest
+
+    - name: Fit a small model with a fresh wheel install
+      if: matrix.python-version == '3.12'
+      run: |
+        uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+        uv run --no-project --isolated --python 3.12 --with "$RUNNER_TEMP"/dist/*.whl python -I - <<'PY'
+        import ibis
+        import numpy as np
+        import pandas as pd
+        from duckreg import DBRegression
+
+        db = ibis.duckdb.connect()
+        db.create_table("data", pd.DataFrame({"x": [0, 0, 1, 1], "y": [1, 3, 3, 5]}))
+        model = DBRegression(None, "data", "y ~ x", None, seed=42, n_bootstraps=0, connection=db)
+        model.fit()
+        np.testing.assert_allclose(model.point_estimate, [2, 2])
+        db.disconnect()
+        PY
