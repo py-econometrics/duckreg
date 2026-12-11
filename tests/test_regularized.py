@@ -34,7 +34,7 @@ def test_ridge_path_matches_augmented_least_squares(shape, column):
         n, y = n[:, None], y[:, None]
     path = ridge_closed_form_batch(X, y, n, grid)
     assert path.shape == (len(grid), X.shape[1])
-    for row, penalty in zip(path, grid):
+    for row, penalty in zip(path, grid, strict=True):
         single = ridge_closed_form(X, y, n, penalty)
         np.testing.assert_allclose(row, single.ravel(), atol=1e-11)
 

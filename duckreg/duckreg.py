@@ -217,10 +217,18 @@ def _add_outcome_means(data: pd.DataFrame, outcomes: list[str]) -> None:
         data[f"mean_{name}"] = data[total] / data["count"]
 
 
-def _linear_data(data: pd.DataFrame, outcomes: list[str], covariates: list[str]):
+def _linear_data(
+    data: pd.DataFrame,
+    outcomes: list[str],
+    covariates: list[str],
+    *,
+    include_intercept: bool = True,
+):
     """Select outcomes in formula order, without matching similarly named covariates."""
     y = data[[f"mean_{name}" for name in outcomes]].to_numpy(dtype=float)
-    X = np.column_stack((np.ones(len(data)), data[covariates].to_numpy(dtype=float)))
+    X = data[covariates].to_numpy(dtype=float)
+    if include_intercept:
+        X = np.column_stack((np.ones(len(data)), X))
     return y, X, data["count"].to_numpy()
 
 

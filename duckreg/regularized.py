@@ -4,6 +4,7 @@ import pandas as pd
 from .duckreg import (
     DuckReg,
     _add_outcome_means,
+    _linear_data,
     ridge_closed_form,
     ridge_closed_form_batch,
 )
@@ -77,8 +78,7 @@ class DuckRidge(DuckReg):
             variance = f", VAR_POP({outcome}) AS var_{outcome}"
 
         self.compress_query = f"""
-        SELECT {groups}, COUNT(*) AS count, SUM({outcome}) AS sum_{outcome},
-               SUM(POW({outcome}, 2)) AS sum_{outcome}_sq{variance}
+        SELECT {groups}, COUNT(*) AS count, SUM({outcome}) AS sum_{outcome}{variance}
         FROM {source}
         GROUP BY {groups}
         """
@@ -86,11 +86,10 @@ class DuckRidge(DuckReg):
         _add_outcome_means(self.df_compressed, self.outcome_vars)
 
     def collect_data(self, data: pd.DataFrame, include_intercept: bool = True):
-        y = data[[f"mean_{self.outcome_vars[0]}"]].to_numpy(dtype=float)
-        X = data[self.covars].to_numpy(dtype=float)
-        if include_intercept:
-            X = np.c_[np.ones(len(data)), X]
-        return y, X, data[["count"]].to_numpy()
+        y, X, n = _linear_data(
+            data, self.outcome_vars, self.covars, include_intercept=include_intercept
+        )
+        return y, X, n[:, None]
 
     def estimate(self, lam: float = 0.1):
         """Estimate ridge regression for single lambda"""

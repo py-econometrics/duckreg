@@ -392,7 +392,7 @@ def make_staggered_binary_adoption_panel(
     ]
 
     for cohort, n_treated, effect in zip(
-        treatment_start_cohorts, num_treated, effect_vectors
+        treatment_start_cohorts, num_treated, effect_vectors, strict=True
     ):
         cohort_units = rng.choice(available_units, size=n_treated, replace=False)
         available_units = np.setdiff1d(available_units, cohort_units, assume_unique=False)

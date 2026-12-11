@@ -3,6 +3,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from ._dml import _CompressedDML
+from ._panel import _event_estimates, _mundlak_columns
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 
 ################################################################################
@@ -170,7 +171,6 @@ class DuckRegression(DuckReg):
                 "standard_error": np.sqrt(np.diag(self.vcov)),
             }
         return {"point_estimate": self.point_estimate}
-
 
 
 ################################################################################
@@ -630,7 +630,6 @@ class DuckPoissonMultinomialRegression(DuckReg):
         return {"point_estimate": self.point_estimate}
 
 
-
 ################################################################################
 
 
@@ -702,8 +701,6 @@ class DuckDML(_CompressedDML, DuckReg):
         return {"point_estimate": self.point_estimate}
 
 
-
-
 ################################################################################
 class DuckMundlak(DuckReg):
     def __init__(
@@ -771,71 +768,30 @@ class DuckMundlak(DuckReg):
         """
         self.conn.execute(self.design_matrix_query)
 
+    @property
+    def rhs(self) -> list[str]:
+        return _mundlak_columns(self.covariates, self.time_col)
+
     def compress_data(self):
-        # Pre-compute column lists to avoid repeated operations
-        cov_cols = [f"{cov}" for cov in self.covariates]
-        unit_avg_cols = [f"avg_{cov}_unit" for cov in self.covariates]
-        time_avg_cols = (
-            [f"avg_{cov}_time" for cov in self.covariates]
-            if self.time_col is not None
-            else []
-        )
-
-        # Build SELECT and GROUP BY columns once
-        select_cols = cov_cols + unit_avg_cols + time_avg_cols
-        select_clause = ", ".join(select_cols)
-        group_by_clause = ", ".join(select_cols)
-
+        columns = ", ".join(self.rhs)
         self.compress_query = f"""
-        SELECT
-            {select_clause},
-            COUNT(*) as count,
-            SUM({self.outcome_var}) as sum_{self.outcome_var}
+        SELECT {columns}, COUNT(*) AS count, SUM({self.outcome_var}) AS sum_{self.outcome_var}
         FROM design_matrix
-        GROUP BY {group_by_clause}
+        GROUP BY {columns}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
-
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        rhs = (
-            self.covariates
-            + [f"avg_{cov}_unit" for cov in self.covariates]
-            + (
-                [f"avg_{cov}_time" for cov in self.covariates]
-                if self.time_col is not None
-                else []
-            )
-        )
-
-        X = data[rhs].values
-        X = np.c_[np.ones(X.shape[0]), X]
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
-
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], self.rhs)
 
     def estimate(self):
         y, X, n = self.collect_data(data=self.df_compressed)
         return wls(X, y, n)
 
     def bootstrap(self):
-        rhs = (
-            self.covariates
-            + [f"avg_{cov}_unit" for cov in self.covariates]
-            + (
-                [f"avg_{cov}_time" for cov in self.covariates]
-                if self.time_col is not None
-                else []
-            )
-        )
-        boot_coefs = np.zeros((self.n_bootstraps, len(rhs) + 1))
+        columns = ", ".join(self.rhs)
+        boot_coefs = np.zeros((self.n_bootstraps, len(self.rhs) + 1))
 
         if self.cluster_col is None:
             # IID bootstrap
@@ -844,15 +800,11 @@ class DuckMundlak(DuckReg):
             ).fetchone()[0]
             self.bootstrap_query = f"""
             SELECT
-                {", ".join([f"{cov}" for cov in self.covariates])},
-                {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
+                {columns},
                 COUNT(*) as count,
                 SUM({self.outcome_var}) as sum_{self.outcome_var}
             FROM design_matrix
-            GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                        {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                        {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
+            GROUP BY {columns}
             """
             total_samples = total_units
         else:
@@ -870,29 +822,21 @@ class DuckMundlak(DuckReg):
             ),
             grouped_data AS (
                 SELECT
-                    {", ".join([f"{cov}" for cov in self.covariates])},
-                    {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                    {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
+                    {columns},
                     {self.cluster_col},
                     COUNT(*) as count,
                     SUM({self.outcome_var}) as sum_{self.outcome_var}
                 FROM design_matrix
-                GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                         {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                         {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
+                GROUP BY {columns},
                          {self.cluster_col}
             )
             SELECT
-                {", ".join([f"{cov}" for cov in self.covariates])},
-                {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
+                {columns},
                 SUM(gd.count * r.mult) as count,
                 SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
             FROM grouped_data gd
             JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                     {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                     {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
+            GROUP BY {columns}
             """
             total_samples = unique_clusters
 
@@ -903,9 +847,7 @@ class DuckMundlak(DuckReg):
             df_boot = self.conn.execute(
                 self.bootstrap_query, [resampled_samples.tolist()]
             ).fetchdf()
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
+            _add_outcome_means(df_boot, [self.outcome_var])
 
             y, X, n = self.collect_data(data=df_boot)
 
@@ -1063,52 +1005,24 @@ class DuckMundlakEventStudy(DuckReg):
         """
 
         self.df_compressed = self.conn.execute(self.compression_query).fetchdf()
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
         # Store for later use
         self.rhs_cols = rhs_cols
 
-    def collect_data(self, data):
-        self._rhs_list = self.rhs_cols
-        X = data[self._rhs_list].values
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
+    def collect_data(self, data: pd.DataFrame):
+        return _linear_data(
+            data, [self.outcome_var], self.rhs_cols, include_intercept=False
+        )
 
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        return y, X, n
-
-    def _event_study_from_res(self, res):
-        event_study_coefs = {}
-        for cohort in self.cohorts:
-            cohort_name = str(cohort)
-            reference_period = self._reference_period(cohort)
-            estimates = []
-            index = []
-            for i in range(self.num_periods + 1):
-                name = f"treatment_time_{cohort_name}_{i}"
-                index.append(name)
-                if i == reference_period:
-                    estimates.append(0.0)
-                else:
-                    estimates.append(float(res.loc[name, "est"]))
-            event_study_coefs[cohort_name] = pd.DataFrame(
-                {"est": estimates}, index=index
-            )
-        return event_study_coefs
+    def _event_study_from_compressed(self, data: pd.DataFrame) -> dict[str, pd.DataFrame]:
+        y, X, n = self.collect_data(data)
+        return _event_estimates(
+            wls(X, y, n), self.rhs_cols, self.cohorts, int(self.num_periods) + 1
+        )
 
     def estimate(self):
-        y, X, n = self.collect_data(data=self.df_compressed)
-        coef = wls(X, y, n)
-        res = pd.DataFrame(
-            {
-                "est": coef.squeeze(),
-            },
-            index=self._rhs_list,
-        )
-        return self._event_study_from_res(res)
+        return self._event_study_from_compressed(self.df_compressed)
 
     def bootstrap(self):
         # list all clusters
@@ -1118,9 +1032,9 @@ class DuckMundlakEventStudy(DuckReg):
         unique_clusters = [c[0] for c in unique_clusters]
 
         boot_coefs = {str(cohort): [] for cohort in self.cohorts}
-        
+
         rhs_clause = ", ".join(self.rhs_cols)
-        
+
         self.bootstrap_query = f"""
         {self.design_matrix_cte},
         resampled AS (
@@ -1150,24 +1064,14 @@ class DuckMundlakEventStudy(DuckReg):
             resampled_clusters = self.rng.choice(
                 unique_clusters, size=len(unique_clusters), replace=True
             )
-            
+
             df_boot = self.conn.execute(
                 self.bootstrap_query, [resampled_clusters.tolist()]
             ).fetchdf()
-            
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
 
-            y, X, n = self.collect_data(data=df_boot)
-            coef = wls(X, y, n)
-            res = pd.DataFrame(
-                {
-                    "est": coef.squeeze(),
-                },
-                index=self._rhs_list,
-            )
-            for c, event_study_coefs in self._event_study_from_res(res).items():
+            _add_outcome_means(df_boot, [self.outcome_var])
+
+            for c, event_study_coefs in self._event_study_from_compressed(df_boot).items():
                 boot_coefs[c].append(event_study_coefs.values.flatten())
 
         # Calculate the covariance matrix for each cohort
@@ -1277,19 +1181,10 @@ class DuckDoubleDemeaning(DuckReg):
         GROUP BY ddot_{self.treatment_var}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        X = data[f"ddot_{self.treatment_var}"].values
-        X = np.c_[np.ones(X.shape[0]), X]
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], [f"ddot_{self.treatment_var}"])
 
     def estimate(self):
         y, X, n = self.collect_data(data=self.df_compressed)
@@ -1353,9 +1248,7 @@ class DuckDoubleDemeaning(DuckReg):
             df_boot = self.conn.execute(
                 self.bootstrap_query, [resampled_units.tolist()]
             ).fetchdf()
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
+            _add_outcome_means(df_boot, [self.outcome_var])
 
             y, X, n = self.collect_data(data=df_boot)
 

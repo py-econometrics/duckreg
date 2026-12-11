@@ -17,6 +17,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from ._dml import _CompressedDML
+from ._panel import _event_estimates, _mundlak_columns
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 from .estimators import (
     _CanonicalGLM,
@@ -222,11 +223,7 @@ class DBMundlak(DBReg):
 
     @property
     def rhs(self) -> list[str]:
-        return (
-            self.covariates
-            + [f"avg_{cov}_unit" for cov in self.covariates]
-            + ([f"avg_{cov}_time" for cov in self.covariates] if self.time_col is not None else [])
-        )
+        return _mundlak_columns(self.covariates, self.time_col)
 
     def prepare_data(self):
         t = self.table_expr()
@@ -256,15 +253,10 @@ class DBMundlak(DBReg):
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        X = np.c_[np.ones(len(data)), data[self.rhs].values]
-        y = data[f"mean_{self.outcome_var}"].values.reshape(-1, 1)
-        n = data["count"].values
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], self.rhs)
 
     def estimate(self):
         y, X, n = self.collect_data(self.df_compressed)
@@ -289,7 +281,7 @@ class DBMundlak(DBReg):
                 boot["count"] *= boot["mult"]
                 boot[f"sum_{self.outcome_var}"] *= boot["mult"]
                 boot = boot.groupby(self.rhs, as_index=False).sum(numeric_only=True)
-                boot[f"mean_{self.outcome_var}"] = boot[f"sum_{self.outcome_var}"] / boot["count"]
+                _add_outcome_means(boot, [self.outcome_var])
                 y, X, n = self.collect_data(boot)
                 boot_coefs[b, :] = wls(X, y, n).flatten()
             return np.cov(boot_coefs.T)
@@ -352,16 +344,10 @@ class DBDoubleDemeaning(DBReg):
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        x = data[f"ddot_{self.treatment_var}"].values
-        X = np.c_[np.ones(len(data)), x]
-        y = data[f"mean_{self.outcome_var}"].values.reshape(-1, 1)
-        n = data["count"].values
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], [f"ddot_{self.treatment_var}"])
 
     def estimate(self):
         y, X, n = self.collect_data(self.df_compressed)
@@ -479,39 +465,18 @@ class DBMundlakEventStudy(DBReg):
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        X = data[self.rhs_cols].values
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        return y, X, n
+        return _linear_data(
+            data, [self.outcome_var], self.rhs_cols, include_intercept=False
+        )
 
     def _event_study_from_compressed(self, data: pd.DataFrame) -> dict[str, pd.DataFrame]:
         y, X, n = self.collect_data(data)
-        coef = wls(X, y, n)
-        res = pd.DataFrame({"est": coef.squeeze()}, index=self.rhs_cols)
-        event_study_coefs = {}
-        for cohort in self.cohorts:
-            cohort_name = str(cohort)
-            reference_period = self._reference_period(cohort)
-            estimates = []
-            index = []
-            for i in range(int(self.num_periods) + 1):
-                name = f"treatment_time_{cohort_name}_{i}"
-                index.append(name)
-                if i == reference_period:
-                    estimates.append(0.0)
-                else:
-                    estimates.append(float(res.loc[name, "est"]))
-            event_study_coefs[cohort_name] = pd.DataFrame(
-                {"est": estimates}, index=index
-            )
-        return event_study_coefs
+        return _event_estimates(
+            wls(X, y, n), self.rhs_cols, self.cohorts, int(self.num_periods) + 1
+        )
 
     def estimate(self):
         return self._event_study_from_compressed(self.df_compressed)
@@ -529,9 +494,7 @@ class DBMundlakEventStudy(DBReg):
             boot["count"] *= boot["mult"]
             boot[f"sum_{self.outcome_var}"] *= boot["mult"]
             boot = boot.groupby(self.rhs_cols, as_index=False).sum(numeric_only=True)
-            boot[f"mean_{self.outcome_var}"] = (
-                boot[f"sum_{self.outcome_var}"] / boot["count"]
-            )
+            _add_outcome_means(boot, [self.outcome_var])
             for cohort, coefs in self._event_study_from_compressed(boot).items():
                 boot_coefs[cohort].append(coefs.values.flatten())
         return {

@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._panel import _event_estimates
 from .bitmap_utils import (
     COHORT_TIME_SUMS_SQL as _COHORT_TIME_SUMS_SQL,
     STATIC_MUNDLAK_DIRECT_SQL as _STATIC_MUNDLAK_DIRECT_SQL,
@@ -279,21 +280,7 @@ class BitmapMundlakEventStudy(_BitmapEstimator):
             np.asarray(y_means, dtype=float).reshape(-1, 1),
             np.asarray(weights, dtype=float),
         ).reshape(-1)
-        estimates = pd.Series(coef, index=rhs)
-
-        result = {}
-        for cohort in self.cohorts:
-            values = []
-            index = []
-            for time_index in range(self.panel.n_times):
-                name = f"treatment_time_{cohort}_{time_index}"
-                index.append(name)
-                if time_index == cohort - 1:
-                    values.append(0.0)
-                else:
-                    values.append(float(estimates[name]))
-            result[str(cohort)] = pd.DataFrame({"est": values}, index=index)
-        return result
+        return _event_estimates(coef, rhs, self.cohorts, self.panel.n_times)
 
     def _cache_event_arrays(self):
         self._cohort_values = np.asarray(self.panel.all_cohorts, dtype=int)
