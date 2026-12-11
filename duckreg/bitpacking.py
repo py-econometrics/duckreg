@@ -36,6 +36,19 @@ __all__ = ["BitmapMundlak", "BitmapMundlakEventStudy"]
 
 
 class _BitmapEstimator:
+    @classmethod
+    def from_long(cls, data: pd.DataFrame, **kwargs):
+        """Build the bitmap layout from a balanced long panel."""
+
+        packer_kwargs = _split_packer_kwargs(kwargs)
+        panel = _LongPanelBitPacker(**packer_kwargs).fit_transform(data)
+        estimator_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in packer_kwargs and key != "data"
+        }
+        return cls(panel, **estimator_kwargs)
+
     def _init_bootstrap(self, seed: int, n_bootstraps: int):
         if n_bootstraps < 0:
             raise ValueError("n_bootstraps must be nonnegative")
@@ -82,19 +95,6 @@ class BitmapMundlak(_BitmapEstimator):
         self.treatment_col = treatment_col or panel.treatment_col
         self.popcount_function = popcount_function
 
-    @classmethod
-    def from_long(cls, data: pd.DataFrame, **kwargs):
-        """Build the bitmap layout from a balanced long panel."""
-
-        packer_kwargs = _split_packer_kwargs(kwargs)
-        panel = _LongPanelBitPacker(**packer_kwargs).fit_transform(data)
-        estimator_kwargs = {
-            key: value
-            for key, value in kwargs.items()
-            if key not in packer_kwargs and key != "data"
-        }
-        return cls(panel, **estimator_kwargs)
-
     @property
     def rhs(self) -> list[str]:
         return [
@@ -119,7 +119,6 @@ class BitmapMundlak(_BitmapEstimator):
             "sum_dy",
         ]
         self.moments = pd.Series(map(float, stats), index=columns)
-        self._cache_unit_arrays()
 
     def estimate(self) -> pd.Series:
         return self._estimate_from_moments(self.moments, float(self.panel.n_units))
@@ -188,6 +187,7 @@ class BitmapMundlak(_BitmapEstimator):
         return pd.Series(values, dtype=float)
 
     def bootstrap(self) -> np.ndarray:
+        self._cache_unit_arrays()
         n_units = self.panel.n_units
         boot_coefs = np.zeros((self.n_bootstraps, len(self.point_estimate)))
         for boot_index in range(self.n_bootstraps):
@@ -227,19 +227,6 @@ class BitmapMundlakEventStudy(_BitmapEstimator):
         self.pre_treat_interactions = pre_treat_interactions
         self.popcount_function = popcount_function
 
-    @classmethod
-    def from_long(cls, data: pd.DataFrame, **kwargs):
-        """Build the bitmap layout from a balanced long panel."""
-
-        packer_kwargs = _split_packer_kwargs(kwargs)
-        panel = _LongPanelBitPacker(**packer_kwargs).fit_transform(data)
-        estimator_kwargs = {
-            key: value
-            for key, value in kwargs.items()
-            if key not in packer_kwargs and key != "data"
-        }
-        return cls(panel, **estimator_kwargs)
-
     def prepare_data(self):
         self.cohorts = self.panel.treated_cohorts
         self.num_periods = self.panel.n_times - 1
@@ -248,7 +235,6 @@ class BitmapMundlakEventStudy(_BitmapEstimator):
         sql = _with_popcount_function(_COHORT_TIME_SUMS_SQL, self.popcount_function)
         with _bitmap_connection(self.panel) as con:
             self.cohort_time = con.execute(sql).fetchdf()
-        self._cache_event_arrays()
 
     def estimate(self) -> dict[str, pd.DataFrame]:
         return self._estimate_from_cohort_time(self.cohort_time)
@@ -346,6 +332,7 @@ class BitmapMundlakEventStudy(_BitmapEstimator):
         return pd.DataFrame.from_records(records)
 
     def bootstrap(self) -> dict[str, np.ndarray]:
+        self._cache_event_arrays()
         n_units = self.panel.n_units
         boot_coefs = {str(cohort): [] for cohort in self.cohorts}
         for _ in range(self.n_bootstraps):

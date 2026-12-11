@@ -244,3 +244,58 @@ def test_bitmap_event_study_unit_cluster_bootstrap_summary():
         assert list(table.index) == list(bitmap.point_estimate[cohort].index)
         assert np.isfinite(table["se"]).all()
         assert (table["se"] >= 0).all()
+
+
+def test_packed_words_match_both_panel_orientations():
+    # Exercise the high bit, full words, partial words and nonbinary outcomes.
+    rng = np.random.default_rng(123)
+    y = rng.choice([-1.5, 0.0, 2.0], size=(65, 128))
+    w = rng.integers(0, 2, size=y.shape)
+    w[63, 63] = w[64, 127] = 1
+    w[0] = 0
+    units, times = np.indices(y.shape)
+    data = pd.DataFrame(
+        {
+            "unit_id": units.ravel(),
+            "time_id": times.ravel(),
+            "Y_it": y.ravel(),
+            "W_it": w.ravel(),
+        }
+    )
+    panel = LongPanelBitPacker().fit_transform(data.sample(frac=1, random_state=1))
+
+    def word(values):
+        return sum(int(bit) << j for j, bit in enumerate(values))
+
+    for treatment, outcomes, W, Y in [
+        (panel.unit_bits, panel.unit_outcome_bits, w, y),
+        (panel.time_bits, panel.time_outcome_bits, w.T, y.T),
+    ]:
+        assert treatment["w_bits"].dtype == outcomes["y_bits"].dtype == np.uint64
+        assert len(treatment) == len(W) * ((W.shape[1] + 63) // 64)
+        planes = {(i, k, v): bits for i, k, v, bits in outcomes.itertuples(index=False)}
+        for i, k, bits, valid in treatment.itertuples(index=False):
+            segment = slice(k * 64, (k + 1) * 64)
+            assert bits == word(W[i, segment])
+            assert valid == (1 << len(W[i, segment])) - 1
+            for v in (-1.5, 2.0):
+                assert planes.get((i, k, v), 0) == word(Y[i, segment] == v)
+    for cohort, k, mask in panel.cohort_masks.itertuples(index=False):
+        assert mask == word(panel.cohorts[k * 64 : (k + 1) * 64] == cohort)
+
+
+def test_zero_outcome_planes_and_point_estimate_without_bootstrap_caches():
+    data = make_one_shot_binary_adoption_panel(
+        num_units=65, num_treated=25, num_periods=17
+    )
+    data["Y_it"] = 0
+    panel = LongPanelBitPacker().fit_transform(data)
+    for frame in (panel.unit_outcome_bits, panel.time_outcome_bits):
+        assert frame.empty and frame["y_bits"].dtype == np.uint64
+    model = BitmapMundlak(panel).fit()
+    np.testing.assert_allclose(model.point_estimate, 0)
+    assert not hasattr(model, "_unit_w")
+    event = BitmapMundlakEventStudy(panel).fit()
+    assert not hasattr(event, "_unit_cohort_codes")
+    for coefs in event.point_estimate.values():
+        np.testing.assert_allclose(coefs["est"], 0)
