@@ -18,13 +18,10 @@ from tqdm import tqdm
 
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 from .estimators import (
-    X_MIN_PILOT,
+    _CanonicalGLM,
     _add_intercept,
     _multinomial_irls,
-    _sigmoid,
-    _softmax,
-    _solve_step,
-    _weighted_logistic_irls,
+    _multinomial_vcov,
     _weighted_poisson_irls,
 )
 
@@ -619,127 +616,26 @@ class DBMundlakEventStudy(DBReg):
         return {"point_estimate": self.point_estimate}
 
 
-class _DBCanonicalGLM(DBReg):
-    """Compressed canonical-link GLM base class using Ibis expressions."""
-
-    family = None
-
-    def __init__(
-        self,
-        db_name: str | None,
-        table_name: str,
-        formula: str,
-        seed: int,
-        n_bootstraps: int = 0,
-        method: str = "one_step",
-        subsample_exponent: float = 5 / 9,
-        max_iter: int = 100,
-        tol: float = 1e-10,
-        **kwargs,
-    ):
-        super().__init__(db_name, table_name, seed, n_bootstraps, **kwargs)
-        if method not in {"one_step", "irls"}:
-            raise ValueError("method must be 'one_step' or 'irls'")
-        self.formula = formula
-        self.method = method
-        self.subsample_exponent = subsample_exponent
-        self.max_iter = max_iter
-        self.tol = tol
-        self._parse_formula()
-
-    def _parse_formula(self):
-        lhs, rhs = self.formula.split("~")
-        if "|" in rhs:
-            raise NotImplementedError("GLM fixed effects are not implemented yet")
-        self.outcome_var = lhs.strip()
-        self.covars = [x.strip() for x in rhs.split("+") if x.strip()]
-
-    def prepare_data(self):
-        self.n_obs = self.scalar_expr(self.table_expr().count())
+class _DBCanonicalGLM(_CanonicalGLM, DBReg):
+    """Compress canonical-link GLMs using Ibis expressions."""
 
     def compression_expr(self):
         t = self.table_expr()
-        return t.group_by(self.covars).aggregate(
-            count=t.count(),
-            sum_y=t[self.outcome_var].sum(),
-        )
+        y = t[self.outcome_var]
+        metrics = {"count": t.count(), "sum_y": y.sum()}
+        if self.family == "poisson":
+            metrics[self._variance_column] = y.var(how="pop")
+        return t.group_by(self.covars).aggregate(**metrics)
 
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
+        self.n_obs = int(self.df_compressed["count"].sum())
 
-    def collect_data(self, data: pd.DataFrame):
-        X = _add_intercept(data[self.covars].values)
-        return X, data["sum_y"].values.astype(float), data["count"].values.astype(float)
-
-    def _pilot_data(self):
-        n = int(np.ceil(self.n_obs ** self.subsample_exponent))
-        n = min(max(n, X_MIN_PILOT), self.n_obs)
-        cols = [self.outcome_var] + self.covars
-        fraction = min(1.0, n / max(self.n_obs, 1))
-        df = self.execute_expr(
+    def _sample(self, cols, fraction, n):
+        return self.execute_expr(
             self.table_expr().select(cols).sample(fraction, seed=self.seed).limit(n)
         )
-        X = _add_intercept(df[self.covars].values)
-        y = df[self.outcome_var].values.astype(float)
-        return X, y, np.ones(len(df))
-
-    def _score_info(self, beta: np.ndarray, data: pd.DataFrame | None = None):
-        X, y_sum, totals = self.collect_data(data if data is not None else self.df_compressed)
-        if self.family == "logistic":
-            mu = np.clip(_sigmoid(X @ beta), 1e-9, 1 - 1e-9)
-            var = mu * (1 - mu)
-        elif self.family == "poisson":
-            mu = np.exp(np.clip(X @ beta, -30, 30))
-            var = mu
-        else:
-            raise ValueError("unknown family")
-        score = X.T @ (y_sum - totals * mu)
-        info = X.T @ ((totals * var)[:, None] * X)
-        return score, info
-
-    def estimate(self):
-        X, y_sum, totals = self.collect_data(self.df_compressed)
-        if self.method == "irls":
-            if self.family == "logistic":
-                return _weighted_logistic_irls(X, y_sum, totals, self.max_iter, self.tol)
-            return _weighted_poisson_irls(X, y_sum, totals, self.max_iter, self.tol)
-
-        X0, y0, n0 = self._pilot_data()
-        if self.family == "logistic":
-            beta0 = _weighted_logistic_irls(X0, y0, n0, self.max_iter, self.tol)
-        else:
-            beta0 = _weighted_poisson_irls(X0, y0, n0, self.max_iter, self.tol)
-        score, info = self._score_info(beta0)
-        return beta0 + _solve_step(info, score)
-
-    def fit_vcov(self, robust: bool = False):
-        _, info = self._score_info(self.point_estimate)
-        bread = np.linalg.inv(info)
-        if not robust:
-            self.vcov = bread
-        else:
-            X, y_sum, totals = self.collect_data(self.df_compressed)
-            if self.family == "logistic":
-                mu = np.clip(_sigmoid(X @ self.point_estimate), 1e-9, 1 - 1e-9)
-            else:
-                mu = np.exp(np.clip(X @ self.point_estimate, -30, 30))
-            grouped_scores = X * (y_sum - totals * mu)[:, None]
-            meat = grouped_scores.T @ grouped_scores
-            self.vcov = bread @ meat @ bread
-        return self.vcov
-
-    def bootstrap(self):
-        raise NotImplementedError(
-            "Bootstrap is not implemented for compressed DB GLM estimators yet. "
-            "Use fit_vcov() with n_bootstraps=0."
-        )
-
-    def summary(self):
-        out = {"point_estimate": self.point_estimate}
-        if hasattr(self, "vcov"):
-            out["standard_error"] = np.sqrt(np.diag(self.vcov))
-        return out
 
 
 class DBLogisticRegression(_DBCanonicalGLM):
@@ -813,17 +709,7 @@ class DBMultinomialLogisticRegression(DBReg):
 
     def fit_vcov(self):
         X, counts = self.collect_data(self.df_compressed)
-        totals = counts.sum(axis=1)
-        G, p = X.shape
-        K1 = len(self.labels) - 1
-        eta = X @ self.point_estimate.T
-        probs = _softmax(np.c_[eta, np.zeros(G)])[:, :K1]
-        info = np.zeros((K1 * p, K1 * p))
-        for k in range(K1):
-            for l in range(K1):
-                w = totals * probs[:, k] * ((1.0 if k == l else 0.0) - probs[:, l])
-                info[k * p : (k + 1) * p, l * p : (l + 1) * p] = X.T @ (w[:, None] * X)
-        self.vcov = np.linalg.inv(info)
+        self.vcov = _multinomial_vcov(X, counts, self.point_estimate)
         return self.vcov
 
     def bootstrap(self):

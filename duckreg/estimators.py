@@ -264,6 +264,28 @@ def _weighted_poisson_irls(
     return beta
 
 
+def _multinomial_info(X, totals, probs):
+    """Fisher information for the nonbaseline classes of a multinomial logit."""
+    p = X.shape[1]
+    classes = probs.shape[1]
+    info = np.empty((classes * p, classes * p))
+    for k in range(classes):
+        rows = slice(k * p, (k + 1) * p)
+        for j in range(k + 1):
+            cols = slice(j * p, (j + 1) * p)
+            w = totals * probs[:, k] * (float(k == j) - probs[:, j])
+            block = X.T @ (w[:, None] * X)
+            info[rows, cols] = block
+            if j != k:
+                info[cols, rows] = block.T
+    return info
+
+
+def _multinomial_vcov(X, counts, beta):
+    probs = _softmax(np.c_[X @ beta.T, np.zeros(len(X))])[:, :-1]
+    return np.linalg.inv(_multinomial_info(X, counts.sum(axis=1), probs))
+
+
 def _multinomial_irls(
     X: np.ndarray,
     class_counts: np.ndarray,
@@ -281,12 +303,7 @@ def _multinomial_irls(
         eta = X @ beta.T
         probs = _softmax(np.c_[eta, np.zeros(G)])[:, :K1]
         score = (class_counts[:, :K1] - totals[:, None] * probs).T @ X
-        info = np.zeros((K1 * p, K1 * p))
-        for k in range(K1):
-            for l in range(K1):
-                w = totals * probs[:, k] * ((1.0 if k == l else 0.0) - probs[:, l])
-                block = X.T @ (w[:, None] * X)
-                info[k * p : (k + 1) * p, l * p : (l + 1) * p] = block
+        info = _multinomial_info(X, totals, probs)
         step = _solve_step(info, score.reshape(-1)).reshape(K1, p)
         max_step = np.max(np.abs(step))
         if max_step > 5:
@@ -301,7 +318,7 @@ def _multinomial_irls(
 X_MIN_PILOT = 200
 
 
-class _DuckCanonicalGLM(DuckReg):
+class _CanonicalGLM:
     """Compressed canonical-link GLM base class.
 
     The exact estimator runs IRLS on grouped sufficient statistics. The
@@ -314,7 +331,7 @@ class _DuckCanonicalGLM(DuckReg):
 
     def __init__(
         self,
-        db_name: str,
+        db_name: str | None,
         table_name: str,
         formula: str,
         seed: int,
@@ -348,48 +365,30 @@ class _DuckCanonicalGLM(DuckReg):
         self.outcome_var = lhs.strip()
         self.covars = [x.strip() for x in rhs.split("+") if x.strip()]
 
-    def prepare_data(self):
-        self.n_obs = self.conn.execute(
-            f"SELECT COUNT(*) FROM {self.table_name}"
-        ).fetchone()[0]
-
-    def compress_data(self):
-        group_by_cols = ", ".join(self.covars)
-        second_moment = ""
         if self.family == "poisson":
             # DuckDB identifiers are case-insensitive, including quoted names.
             used_names = {name.casefold() for name in self.covars} | {"count", "sum_y"}
             self._variance_column = "_duckreg_var_y"
             while self._variance_column.casefold() in used_names:
                 self._variance_column += "_"
-            second_moment = f", VAR_POP({self.outcome_var}) AS {self._variance_column}"
-        self.agg_query = f"""
-        SELECT {group_by_cols}, COUNT(*) AS count,
-               SUM({self.outcome_var}) AS sum_y{second_moment}
-        FROM {self.table_name}
-        GROUP BY {group_by_cols}
-        """
-        self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
+
+    def prepare_data(self):
+        """The compressed counts give the sample size without a separate scan."""
 
     def collect_data(self, data: pd.DataFrame):
-        X = _add_intercept(data[self.covars].values)
-        return X, data["sum_y"].values.astype(float), data["count"].values.astype(float)
+        X = _add_intercept(data[self.covars].to_numpy())
+        return X, data["sum_y"].to_numpy(dtype=float), data["count"].to_numpy(dtype=float)
 
     def _pilot_data(self):
         n = int(np.ceil(self.n_obs ** self.subsample_exponent))
         n = min(max(n, X_MIN_PILOT), self.n_obs)
         cols = [self.outcome_var] + self.covars
         fraction = min(1.0, n / max(self.n_obs, 1))
-        table = self.conn.table(self.table_name)
-        df = self.conn.to_pandas(
-            table.select(cols).sample(fraction, seed=self.seed).limit(n)
-        )
-        X = _add_intercept(df[self.covars].values)
-        y = df[self.outcome_var].values.astype(float)
-        return X, y, np.ones(len(df))
+        df = self._sample(cols, fraction, n)
+        X = _add_intercept(df[self.covars].to_numpy())
+        return X, df[self.outcome_var].to_numpy(dtype=float), np.ones(len(df))
 
-    def _score_info(self, beta: np.ndarray, data: pd.DataFrame | None = None):
-        X, y_sum, totals = self.collect_data(data if data is not None else self.df_compressed)
+    def _mean_info(self, X, totals, beta):
         if self.family == "logistic":
             mu = np.clip(_sigmoid(X @ beta), 1e-9, 1 - 1e-9)
             var = mu * (1 - mu)
@@ -398,43 +397,36 @@ class _DuckCanonicalGLM(DuckReg):
             var = mu
         else:
             raise ValueError("unknown family")
-        score = X.T @ (y_sum - totals * mu)
-        info = X.T @ ((totals * var)[:, None] * X)
-        return score, info
+        return mu, X.T @ ((totals * var)[:, None] * X)
+
+    def _score_info(self, beta: np.ndarray, data: pd.DataFrame | None = None):
+        X, y_sum, totals = self.collect_data(self.df_compressed if data is None else data)
+        mu, info = self._mean_info(X, totals, beta)
+        return X.T @ (y_sum - totals * mu), info
 
     def estimate(self):
-        X, y_sum, totals = self.collect_data(self.df_compressed)
+        solver = _weighted_logistic_irls if self.family == "logistic" else _weighted_poisson_irls
         if self.method == "irls":
-            if self.family == "logistic":
-                return _weighted_logistic_irls(X, y_sum, totals, self.max_iter, self.tol)
-            return _weighted_poisson_irls(X, y_sum, totals, self.max_iter, self.tol)
-
-        X0, y0, n0 = self._pilot_data()
-        if self.family == "logistic":
-            beta0 = _weighted_logistic_irls(X0, y0, n0, self.max_iter, self.tol)
-        else:
-            beta0 = _weighted_poisson_irls(X0, y0, n0, self.max_iter, self.tol)
-        score, info = self._score_info(beta0)
-        return beta0 + _solve_step(info, score)
+            return solver(*self.collect_data(self.df_compressed), self.max_iter, self.tol)
+        beta = solver(*self._pilot_data(), self.max_iter, self.tol)
+        score, info = self._score_info(beta)
+        return beta + _solve_step(info, score)
 
     def fit_vcov(self, robust: bool = False):
         """Compute model-based covariance, or rowwise HC0 if robust=True."""
-        _, info = self._score_info(self.point_estimate)
+        X, y_sum, totals = self.collect_data(self.df_compressed)
+        mu, info = self._mean_info(X, totals, self.point_estimate)
         bread = np.linalg.inv(info)
         if not robust:
             self.vcov = bread
         else:
-            X, y_sum, totals = self.collect_data(self.df_compressed)
+            # Within-cell scores can cancel even when their squares are large.
             if self.family == "logistic":
-                mu = np.clip(_sigmoid(X @ self.point_estimate), 1e-9, 1 - 1e-9)
-                # Counts of ones and zeros suffice for the sum of squared scores.
                 rss = y_sum * (1 - mu) ** 2 + (totals - y_sum) * mu**2
             else:
-                mu = np.exp(np.clip(X @ self.point_estimate, -30, 30))
                 # Center the second moment to avoid subtracting large raw moments.
                 var_y = self.df_compressed[self._variance_column].to_numpy(dtype=float)
                 rss = totals * (var_y + (y_sum / totals - mu) ** 2)
-            # Sum squared row residuals within cells, not squared cell residual sums.
             meat = X.T @ (rss[:, None] * X)
             self.vcov = bread @ meat @ bread
         return self.vcov
@@ -450,6 +442,28 @@ class _DuckCanonicalGLM(DuckReg):
         if hasattr(self, "vcov"):
             out["standard_error"] = np.sqrt(np.diag(self.vcov))
         return out
+
+
+class _DuckCanonicalGLM(_CanonicalGLM, DuckReg):
+    def compress_data(self):
+        group_by_cols = ", ".join(self.covars)
+        second_moment = ""
+        if self.family == "poisson":
+            second_moment = f", VAR_POP({self.outcome_var}) AS {self._variance_column}"
+        self.agg_query = f"""
+        SELECT {group_by_cols}, COUNT(*) AS count,
+               SUM({self.outcome_var}) AS sum_y{second_moment}
+        FROM {self.table_name}
+        GROUP BY {group_by_cols}
+        """
+        self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
+        self.n_obs = int(self.df_compressed["count"].sum())
+
+    def _sample(self, cols, fraction, n):
+        table = self.conn.table(self.table_name)
+        return self.conn.to_pandas(
+            table.select(cols).sample(fraction, seed=self.seed).limit(n)
+        )
 
 
 class DuckLogisticRegression(_DuckCanonicalGLM):
@@ -529,17 +543,7 @@ class DuckMultinomialLogisticRegression(DuckReg):
 
     def fit_vcov(self):
         X, counts = self.collect_data(self.df_compressed)
-        totals = counts.sum(axis=1)
-        G, p = X.shape
-        K1 = len(self.labels) - 1
-        eta = X @ self.point_estimate.T
-        probs = _softmax(np.c_[eta, np.zeros(G)])[:, :K1]
-        info = np.zeros((K1 * p, K1 * p))
-        for k in range(K1):
-            for l in range(K1):
-                w = totals * probs[:, k] * ((1.0 if k == l else 0.0) - probs[:, l])
-                info[k * p : (k + 1) * p, l * p : (l + 1) * p] = X.T @ (w[:, None] * X)
-        self.vcov = np.linalg.inv(info)
+        self.vcov = _multinomial_vcov(X, counts, self.point_estimate)
         return self.vcov
 
     def bootstrap(self):
