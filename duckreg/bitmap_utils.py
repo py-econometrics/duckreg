@@ -201,6 +201,8 @@ class LongPanelBitPacker:
         missing = sorted(required.difference(data.columns))
         if missing:
             raise ValueError(f"Missing required columns: {missing}")
+        if data.empty:
+            raise ValueError("The panel must contain at least one observation")
         if data.duplicated([self.unit_col, self.time_col]).any():
             raise ValueError("The long panel has duplicate unit-time rows")
 
@@ -253,10 +255,10 @@ class LongPanelBitPacker:
             y=y,
             w=w,
             outcome_values=outcome_values,
-            unit_bits=_pack_treatment_unit_chunks(w),
-            time_bits=_pack_treatment_time_chunks(w),
-            unit_outcome_bits=_pack_outcome_unit_chunks(y, stored_outcome_values),
-            time_outcome_bits=_pack_outcome_time_chunks(y, stored_outcome_values),
+            unit_bits=_pack_treatment_chunks(w, "unit_index"),
+            time_bits=_pack_treatment_chunks(w.T, "time_index"),
+            unit_outcome_bits=_pack_outcome_chunks(y, stored_outcome_values, "unit_index"),
+            time_outcome_bits=_pack_outcome_chunks(y.T, stored_outcome_values, "time_index"),
             cohorts=cohorts,
             cohort_masks=_pack_cohort_masks(cohorts),
             unit_col=self.unit_col,
@@ -289,15 +291,16 @@ def bitmap_translation_table(panel: BitmapPanel) -> pd.DataFrame:
     """Format a small panel's unit-major treatment and outcome layout."""
 
     rows = []
+    binary = _is_binary_support(panel.outcome_values)
     for row in panel.unit_bits.itertuples(index=False):
         start = int(row.chunk) * CHUNK_BITS
         stop = min(start + CHUNK_BITS, panel.n_times)
         width = stop - start
         unit_index = int(row.unit_index)
         values = panel.y[unit_index, start:stop]
-        if _is_binary_support(panel.outcome_values):
+        if binary:
             y_display_key = "Y_bitmap"
-            y_display = _bitmap_string(_mask_from_bits(values == 1), width)
+            y_display = _bitmap_string(_pack_rows(values[None, :] == 1)[0, 0], width)
         else:
             y_display_key = "Y_values"
             y_display = "".join(_format_outcome_value(value) for value in values)
@@ -389,7 +392,7 @@ def make_staggered_binary_adoption_panel(
     ]
 
     for cohort, n_treated, effect in zip(
-        treatment_start_cohorts, num_treated, effect_vectors
+        treatment_start_cohorts, num_treated, effect_vectors, strict=True
     ):
         cohort_units = rng.choice(available_units, size=n_treated, replace=False)
         available_units = np.setdiff1d(available_units, cohort_units, assume_unique=False)
@@ -454,14 +457,6 @@ def _arrays_to_long_panel(y: np.ndarray, w: np.ndarray) -> pd.DataFrame:
     )
 
 
-def _mask_from_bits(bits: np.ndarray) -> np.uint64:
-    value = 0
-    for offset, bit in enumerate(bits):
-        if int(bit):
-            value |= 1 << offset
-    return np.uint64(value)
-
-
 def _bitmap_string(value: int, width: int) -> str:
     return "".join("1" if (int(value) >> offset) & 1 else "0" for offset in range(width))
 
@@ -472,128 +467,72 @@ def _first_treated_period(w: np.ndarray) -> np.ndarray:
     return np.where(any_treated, first, -1).astype(int)
 
 
-def _valid_mask(width: int) -> np.uint64:
-    return np.uint64((1 << width) - 1)
+def _pack_rows(bits: np.ndarray) -> np.ndarray:
+    """Pack each row into 64-bit words, starting with the least significant bit."""
+    packed = np.packbits(bits, axis=1, bitorder="little")
+    # packbits pads the last byte. Pad to a full word before reinterpreting it.
+    padding = -packed.shape[1] % (CHUNK_BITS // 8)
+    if padding:
+        packed = np.pad(packed, ((0, 0), (0, padding)))
+    return np.ascontiguousarray(packed).view("<u8").astype(np.uint64, copy=False)
 
 
-def _pack_treatment_unit_chunks(w: np.ndarray) -> pd.DataFrame:
-    records = []
-    n_units, n_times = w.shape
-    n_chunks = int(np.ceil(n_times / CHUNK_BITS))
-    for unit_index in range(n_units):
-        for chunk in range(n_chunks):
-            start = chunk * CHUNK_BITS
-            stop = min(start + CHUNK_BITS, n_times)
-            width = stop - start
-            records.append(
+def _pack_treatment_chunks(w: np.ndarray, index: str) -> pd.DataFrame:
+    words = _pack_rows(w)
+    rows, chunks = words.shape
+    valid = np.full(chunks, np.iinfo(np.uint64).max, dtype=np.uint64)
+    remainder = w.shape[1] % CHUNK_BITS
+    if remainder:
+        valid[-1] = (1 << remainder) - 1
+    return pd.DataFrame(
+        {
+            index: np.repeat(np.arange(rows), chunks),
+            "chunk": np.tile(np.arange(chunks), rows),
+            "w_bits": words.ravel(),
+            "valid_mask": np.tile(valid, rows),
+        }
+    )
+
+
+def _pack_outcome_chunks(y: np.ndarray, values: np.ndarray, index: str) -> pd.DataFrame:
+    """Keep only nonempty words, processing one outcome value at a time."""
+    planes = []
+    for value in values:
+        words = _pack_rows(y == value)
+        rows, chunks = np.nonzero(words)
+        planes.append(
+            pd.DataFrame(
                 {
-                    "unit_index": unit_index,
-                    "chunk": chunk,
-                    "w_bits": _mask_from_bits(w[unit_index, start:stop]),
-                    "valid_mask": _valid_mask(width),
+                    index: rows,
+                    "chunk": chunks,
+                    "outcome_value": float(value),
+                    "y_bits": words[rows, chunks],
                 }
             )
-    return pd.DataFrame(records)
-
-
-def _pack_treatment_time_chunks(w: np.ndarray) -> pd.DataFrame:
-    records = []
-    n_units, n_times = w.shape
-    n_chunks = int(np.ceil(n_units / CHUNK_BITS))
-    for time_index in range(n_times):
-        for chunk in range(n_chunks):
-            start = chunk * CHUNK_BITS
-            stop = min(start + CHUNK_BITS, n_units)
-            width = stop - start
-            records.append(
-                {
-                    "time_index": time_index,
-                    "chunk": chunk,
-                    "w_bits": _mask_from_bits(w[start:stop, time_index]),
-                    "valid_mask": _valid_mask(width),
-                }
-            )
-    return pd.DataFrame(records)
-
-
-def _pack_outcome_unit_chunks(y: np.ndarray, outcome_values: np.ndarray) -> pd.DataFrame:
-    records = []
-    n_units, n_times = y.shape
-    n_chunks = int(np.ceil(n_times / CHUNK_BITS))
-    for outcome_value in outcome_values:
-        for unit_index in range(n_units):
-            for chunk in range(n_chunks):
-                start = chunk * CHUNK_BITS
-                stop = min(start + CHUNK_BITS, n_times)
-                mask = _mask_from_bits(y[unit_index, start:stop] == outcome_value)
-                if int(mask) != 0:
-                    records.append(
-                        {
-                            "unit_index": unit_index,
-                            "chunk": chunk,
-                            "outcome_value": float(outcome_value),
-                            "y_bits": mask,
-                        }
-                    )
-    return _outcome_bits_frame(records, ["unit_index", "chunk", "outcome_value", "y_bits"])
-
-
-def _pack_outcome_time_chunks(y: np.ndarray, outcome_values: np.ndarray) -> pd.DataFrame:
-    records = []
-    n_units, n_times = y.shape
-    n_chunks = int(np.ceil(n_units / CHUNK_BITS))
-    for outcome_value in outcome_values:
-        for time_index in range(n_times):
-            for chunk in range(n_chunks):
-                start = chunk * CHUNK_BITS
-                stop = min(start + CHUNK_BITS, n_units)
-                mask = _mask_from_bits(y[start:stop, time_index] == outcome_value)
-                if int(mask) != 0:
-                    records.append(
-                        {
-                            "time_index": time_index,
-                            "chunk": chunk,
-                            "outcome_value": float(outcome_value),
-                            "y_bits": mask,
-                        }
-                    )
-    return _outcome_bits_frame(records, ["time_index", "chunk", "outcome_value", "y_bits"])
-
-
-def _outcome_bits_frame(records: list[dict[str, Any]], columns: list[str]) -> pd.DataFrame:
-    frame = pd.DataFrame.from_records(records, columns=columns)
-    if frame.empty:
-        for column in columns:
-            if column == "outcome_value":
-                frame[column] = pd.Series(dtype=np.float64)
-            elif column == "y_bits":
-                frame[column] = pd.Series(dtype=np.uint64)
-            else:
-                frame[column] = pd.Series(dtype=np.int64)
-        return frame
-    int_columns = [column for column in columns if column not in {"outcome_value", "y_bits"}]
-    frame[int_columns] = frame[int_columns].astype(np.int64)
-    frame["outcome_value"] = frame["outcome_value"].astype(np.float64)
-    frame["y_bits"] = frame["y_bits"].astype(np.uint64)
-    return frame
+        )
+    if planes:
+        return pd.concat(planes, ignore_index=True)
+    # An all-zero outcome has no stored planes. DuckDB still needs the schema.
+    return pd.DataFrame(
+        {
+            index: pd.Series(dtype=np.int64),
+            "chunk": pd.Series(dtype=np.int64),
+            "outcome_value": pd.Series(dtype=np.float64),
+            "y_bits": pd.Series(dtype=np.uint64),
+        }
+    )
 
 
 def _pack_cohort_masks(cohorts: np.ndarray) -> pd.DataFrame:
-    records = []
-    n_units = len(cohorts)
-    n_chunks = int(np.ceil(n_units / CHUNK_BITS))
-    for cohort in sorted(int(c) for c in np.unique(cohorts)):
-        for chunk in range(n_chunks):
-            start = chunk * CHUNK_BITS
-            stop = min(start + CHUNK_BITS, n_units)
-            records.append(
-                {
-                    "cohort": cohort,
-                    "chunk": chunk,
-                    "mask": _mask_from_bits(cohorts[start:stop] == cohort),
-                }
-            )
-    return pd.DataFrame(records)
+    values = np.unique(cohorts)
+    masks = np.vstack([_pack_rows(cohorts[None, :] == c) for c in values])
+    return pd.DataFrame(
+        {
+            "cohort": np.repeat(values, masks.shape[1]),
+            "chunk": np.tile(np.arange(masks.shape[1]), len(values)),
+            "mask": masks.ravel(),
+        }
+    )
 
 
 def _bitmap_connection(panel: BitmapPanel):
@@ -648,7 +587,7 @@ def _event_study_row(
 
 
 def _is_binary_support(values: np.ndarray) -> bool:
-    return set(values.tolist()).issubset({0, 1, 0.0, 1.0})
+    return set(values.tolist()).issubset({0, 1})
 
 
 def _format_outcome_value(value: float) -> str:

@@ -12,7 +12,7 @@ def _looks_like_ibis_backend(obj: Any) -> bool:
 
 def _is_select_query(query: str) -> bool:
     query_start = query.lstrip().lower()
-    return query_start.startswith("select") or query_start.startswith("with")
+    return query_start.startswith(("select", "with"))
 
 
 class IbisQueryResult:
@@ -51,8 +51,7 @@ class IbisQueryResult:
         return list(df.itertuples(index=False, name=None))
 
     def fetchone(self) -> tuple | None:
-        rows = self.fetchall()
-        return rows[0] if rows else None
+        return next(self._materialize().itertuples(index=False, name=None), None)
 
 
 class IbisConnectionAdapter:
@@ -68,7 +67,9 @@ class IbisConnectionAdapter:
             return module_parts[2]
         return type(self.backend).__name__
 
-    def execute(self, query: str, params: list | tuple | None = None) -> IbisQueryResult:
+    def execute(
+        self, query: str, params: list | tuple | None = None
+    ) -> IbisQueryResult:
         if params is None and _is_select_query(query):
             dataframe = self.backend.sql(query).execute(limit=None)
             if isinstance(dataframe, pd.Series):
@@ -132,7 +133,6 @@ def _connect_ibis_backend(
         ) from exc
 
 
-######################################################################
 class DuckReg(ABC):
     def __init__(
         self,
@@ -181,14 +181,14 @@ class DuckReg(ABC):
         pass
 
     def fit(self):
-        self.prepare_data()
-        self.compress_data()
-
-        self.point_estimate = self.estimate()
-        if self.n_bootstraps > 0:
-            self.vcov = self.bootstrap()
-        self._close_connection()
-        return None
+        try:
+            self.prepare_data()
+            self.compress_data()
+            self.point_estimate = self.estimate()
+            if self.n_bootstraps > 0:
+                self.vcov = self.bootstrap()
+        finally:
+            self._close_connection()
 
     def summary(self) -> dict:
         """Summary of regression
@@ -204,94 +204,90 @@ class DuckReg(ABC):
         return {"point_estimate": self.point_estimate}
 
     def queries(self) -> dict:
-        """Collect all query methods in the class
+        """Return the SQL statements prepared so far."""
+        return {name: sql for name, sql in vars(self).items() if "query" in name}
 
-        Returns:
-            dict: Dictionary of query methods
-        """
-        self._query_names = [x for x in dir(self) if "query" in x]
-        self.queries = {
-            k: getattr(self, self._query_names[c])
-            for c, k in enumerate(self._query_names)
-        }
-        return self.queries
+
+def _add_outcome_means(data: pd.DataFrame, outcomes: list[str]) -> None:
+    """Compute cell means, including when an integer SUM arrives as Decimal."""
+    for name in outcomes:
+        total = f"sum_{name}"
+        if data[total].dtype == object:
+            data[total] = data[total].astype(float)
+        data[f"mean_{name}"] = data[total] / data["count"]
+
+
+def _linear_data(
+    data: pd.DataFrame,
+    outcomes: list[str],
+    covariates: list[str],
+    *,
+    include_intercept: bool = True,
+):
+    """Select outcomes in formula order, without matching similarly named covariates."""
+    y = data[[f"mean_{name}" for name in outcomes]].to_numpy(dtype=float)
+    X = data[covariates].to_numpy(dtype=float)
+    if include_intercept:
+        X = np.column_stack((np.ones(len(data)), X))
+    return y, X, data["count"].to_numpy()
+
+
+def _weighted_data(X: np.ndarray, y: np.ndarray, n: np.ndarray):
+    """Scale the rows of X and y while preserving the outcome dimensions."""
+    X, y = np.asarray(X), np.asarray(y)
+    weights = np.asarray(n, dtype=float)
+    if weights.ndim == 2 and weights.shape[1] == 1:
+        weights = weights[:, 0]
+    if X.ndim != 2 or y.ndim not in (1, 2) or len(y) != len(X):
+        raise ValueError("X must be a matrix and y must have one row per observation")
+    if weights.shape != (len(X),):
+        raise ValueError("Expected one frequency weight per observation")
+    if not np.isfinite(weights).all() or (weights < 0).any():
+        raise ValueError("Frequency weights must be finite and nonnegative")
+    scale = np.sqrt(weights)
+    return X * scale[:, None], y * (scale if y.ndim == 1 else scale[:, None])
 
 
 def wls(X: np.ndarray, y: np.ndarray, n: np.ndarray) -> np.ndarray:
-    """Weighted least squares with frequency weights"""
-    N = np.sqrt(n)
-    N = N.reshape(-1, 1) if N.ndim == 1 else N
-    Xn = X * N
-    yn = y * N
-    betahat = np.linalg.lstsq(Xn, yn, rcond=None)[0]
-    return betahat
+    """Weighted least squares with frequency weights and one or more outcomes."""
+    Xn, yn = _weighted_data(X, y, n)
+    return np.linalg.lstsq(Xn, yn, rcond=None)[0]
 
 
 def ridge_closed_form(
     X: np.ndarray, y: np.ndarray, n: np.ndarray, lam: float
 ) -> np.ndarray:
-    """Ridge regression with data augmented representation
-    Trad ridge: (X'X + lam I)^{-1} X' y
-    Augmentation: Xtilde = [X; sqrt(lam) I], ytilde = [y; 0]
-    this lets us use lstsq solver, which is more optimized than using normal equations
-
-    Args:
-        X (np.ndarray): Design matrix
-        y (np.ndarray): Outcome vector
-        n (np.ndarray): Frequency weights
-        lam (float): Regularization parameter
-
-    Returns:
-        np.ndarray: Coefficient estimates
-    """
-    k = X.shape[1]
-    N = np.sqrt(n)
-    Xn = X * N
-    yn = y * N
-    Xtilde = np.r_[Xn, np.diag(np.repeat(np.sqrt(lam), k))]
-    ytilde = np.concatenate([yn, np.zeros(shape=(k, 1))])
-    betahat = np.linalg.lstsq(Xtilde, ytilde, rcond=None)[0]
-    return betahat
+    """Solve ridge by augmenting the weighted design with sqrt(lam) times I."""
+    if not np.isfinite(lam) or lam < 0:
+        raise ValueError("The ridge penalty must be finite and nonnegative")
+    Xn, yn = _weighted_data(X, y, n)
+    k = Xn.shape[1]
+    design = np.vstack([Xn, np.sqrt(lam) * np.eye(k)])
+    outcome = np.concatenate([yn, np.zeros((k, *yn.shape[1:]))])
+    return np.linalg.lstsq(design, outcome, rcond=None)[0]
 
 
 def ridge_closed_form_batch(
     X: np.ndarray, y: np.ndarray, n: np.ndarray, lambda_grid: np.ndarray
 ) -> np.ndarray:
-    """Optimized ridge regression for multiple lambda values
-    Pre-computes reusable components to avoid repeated work in lambda grid search
+    """Fit a single-outcome ridge path with one SVD of the weighted design.
 
-    Args:
-        X (np.ndarray): Design matrix
-        y (np.ndarray): Outcome vector
-        n (np.ndarray): Frequency weights
-        lambda_grid (np.ndarray): Array of regularization parameters
-
-    Returns:
-        np.ndarray: Coefficient estimates, shape (n_lambdas, n_features)
+    Returns one coefficient row per penalty, in the order supplied.
     """
-    k = X.shape[1]
-    n_lambdas = len(lambda_grid)
+    penalties = np.asarray(lambda_grid, dtype=float)
+    if penalties.ndim != 1 or not penalties.size:
+        raise ValueError("lambda_grid must be a nonempty vector")
+    if not np.isfinite(penalties).all() or (penalties < 0).any():
+        raise ValueError("Ridge penalties must be finite and nonnegative")
+    Xn, yn = _weighted_data(X, y, n)
+    if yn.ndim == 2 and yn.shape[1] != 1:
+        raise ValueError("The ridge path requires a single outcome")
 
-    # Pre-compute weight matrix (done once)
-    N = np.sqrt(n)
-    # Pre-compute weighted X and y (done once)
-    Xn = X * N
-    yn = y * N
-
-    # Pre-allocate identity matrix and zero vector (done once)
-    I_k = np.eye(k)
-    zeros_k = np.zeros((k, 1))
-
-    # Pre-allocate result array
-    coefs = np.zeros((n_lambdas, k))
-
-    # Loop over lambda values (only lambda-dependent operations)
-    for i, lam in enumerate(lambda_grid):
-        # Only lambda-dependent work: scale identity and concatenate
-        sqrt_lam_I = np.sqrt(lam) * I_k
-        Xtilde = np.vstack([Xn, sqrt_lam_I])
-        ytilde = np.vstack([yn, zeros_k])
-
-        coefs[i, :] = np.linalg.lstsq(Xtilde, ytilde, rcond=None)[0].flatten()
-
-    return coefs
+    U, s, Vt = np.linalg.svd(Xn, full_matrices=False)
+    # The augmented design has singular values sqrt(s**2 + lambda).
+    # Match lstsq's rank cutoff, including at lambda=0 for collinear columns.
+    denom = s**2 + penalties[:, None]
+    rcond = np.finfo(s.dtype).eps * sum(Xn.shape)
+    cutoff = rcond**2 * denom.max(axis=1, keepdims=True, initial=0)
+    factors = np.divide(s, denom, out=np.zeros_like(denom), where=denom > cutoff)
+    return (factors * (U.T @ yn.ravel())) @ Vt

@@ -126,3 +126,47 @@ def test_db_double_demeaning_matches_duck_double_demeaning(tmp_path):
     old.fit()
     new.fit()
     np.testing.assert_allclose(new.point_estimate, old.point_estimate)
+
+
+def test_panel_estimators_accept_integer_outcomes(tmp_path):
+    # All three designs should recover a constant effect of 4 after adoption.
+    df = pd.DataFrame(
+        [
+            (unit, t, int(t >= start))
+            for unit, start in enumerate([1, 2, 3, 3])
+            for t in range(3)
+        ],
+        columns=["unit", "t", "d"],
+    )
+    df["y"] = df["unit"] + 2 * df["t"] + 4 * df["d"]
+    db = _make_con(tmp_path, df)
+    common = dict(
+        db_name=None,
+        connection=db,
+        table_name="data",
+        outcome_var="y",
+        unit_col="unit",
+        time_col="t",
+        cluster_col="unit",
+        seed=42,
+    )
+    try:
+        for cls in (DuckMundlak, DBMundlak):
+            model = cls(**common, covariates=["d"], n_bootstraps=3)
+            model.fit()
+            np.testing.assert_allclose(model.point_estimate[1], 4.0)
+            assert np.isfinite(model.vcov).all()
+        for cls in (DuckDoubleDemeaning, DBDoubleDemeaning):
+            model = cls(**common, treatment_var="d", n_bootstraps=0)
+            model.fit()
+            np.testing.assert_allclose(model.point_estimate[1], 4.0)
+        for cls in (duckreg.DuckMundlakEventStudy, duckreg.DBMundlakEventStudy):
+            model = cls(**common, treatment_col="d", n_bootstraps=3)
+            model.fit()
+            for cohort, expected in [("1", [0, 4, 4]), ("2", [0, 0, 4])]:
+                np.testing.assert_allclose(
+                    model.point_estimate[cohort]["est"], expected, atol=1e-10
+                )
+                assert np.isfinite(model.vcov[cohort]).all()
+    finally:
+        db.disconnect()

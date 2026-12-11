@@ -1,8 +1,10 @@
 import numpy as np
 import pandas as pd
-from typing import Union
-from tqdm import tqdm
-from .duckreg import DuckReg, wls
+
+from ._bootstrap import _event_bootstrap, _ols_bootstrap, _panel_bootstrap
+from ._dml import _CompressedDML
+from ._panel import _event_estimates, _mundlak_columns
+from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 
 ################################################################################
 
@@ -53,66 +55,29 @@ class DuckRegression(DuckReg):
         pass
 
     def compress_data(self):
-        # Pre-compute expressions once to avoid repeated string operations
-        group_by_cols = ", ".join(self.strata_cols)
-
-        # Build aggregation expressions more efficiently
-        agg_parts = ["COUNT(*) as count"]
-        sum_expressions = []
-        sum_sq_expressions = []
-
-        for var in self.outcome_vars:
-            sum_expr = f"SUM({var}) as sum_{var}"
-            sum_sq_expr = f"SUM(POW({var}, 2)) as sum_{var}_sq"
-            sum_expressions.append(sum_expr)
-            sum_sq_expressions.append(sum_sq_expr)
-
-        # Single join operation instead of multiple concatenations
-        all_agg_expressions = ", ".join(
-            agg_parts + sum_expressions + sum_sq_expressions
-        )
-
+        groups = ", ".join(self.strata_cols)
+        sums = [f"SUM({name}) AS sum_{name}" for name in self.outcome_vars]
+        squares = [f"SUM(POW({name}, 2)) AS sum_{name}_sq" for name in self.outcome_vars]
         self.agg_query = f"""
-        SELECT {group_by_cols}, {all_agg_expressions}
+        SELECT {groups}, COUNT(*) AS count, {", ".join(sums + squares)}
         FROM {self.table_name}
-        GROUP BY {group_by_cols}
+        GROUP BY {groups}
         """
-
         self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
-
-        # Pre-compute column lists
-        sum_cols = [f"sum_{var}" for var in self.outcome_vars]
-        sum_sq_cols = [f"sum_{var}_sq" for var in self.outcome_vars]
-
-        self.df_compressed.columns = (
-            self.strata_cols + ["count"] + sum_cols + sum_sq_cols
-        )
-
-        # Single eval operation for all means
-        mean_expressions = [
-            f"mean_{var} = sum_{var}/count" for var in self.outcome_vars
+        # DuckDB resolves names case-insensitively. Pandas needs the formula's spelling.
+        self.df_compressed.columns = [
+            *self.strata_cols, "count",
+            *(f"sum_{name}" for name in self.outcome_vars),
+            *(f"sum_{name}_sq" for name in self.outcome_vars),
         ]
-        if mean_expressions:
-            self.df_compressed.eval("\n".join(mean_expressions), inplace=True)
+        _add_outcome_means(self.df_compressed, self.outcome_vars)
 
-    def collect_data(self, data: pd.DataFrame) -> pd.DataFrame:
-        y = data.filter(
-            regex=f"mean_{'(' + '|'.join(self.outcome_vars) + ')'}", axis=1
-        ).values
-        X = data[self.covars].values
-        n = data["count"].values
-
-        # y and X need to be two-dimensional for the shared WLS helper.
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        X = np.c_[np.ones(X.shape[0]), X]
-
-        return y, X, n
+    def collect_data(self, data: pd.DataFrame):
+        return _linear_data(data, self.outcome_vars, self.covars)
 
     def estimate(self):
-        y, X, n = self.collect_data(data=self.df_compressed)
-        betahat = wls(X, y, n).flatten()
-        return betahat
+        y, X, n = self.collect_data(self.df_compressed)
+        return wls(X, y, n).flatten()
 
     def fit_vcov(self):
         """compressed estimation of the heteroskedasticity-robust variance covariance matrix"""
@@ -134,80 +99,7 @@ class DuckRegression(DuckReg):
 
     def bootstrap(self):
         self.se = "bootstrap"
-        boot_coefs = np.zeros(
-            (
-                self.n_bootstraps,
-                (len(self.strata_cols) + 1) * len(self.outcome_vars),
-            )
-        )
-
-        if not self.cluster_col:
-            # IID bootstrap
-            total_rows = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.rowid_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            # unique_rows = total_rows
-            unique_groups = np.arange(total_rows)  # Add this line
-            self.bootstrap_query = f"""
-            SELECT {", ".join(self.strata_cols)}, {", ".join(["COUNT(*) as count"] + [f"SUM({var}) as sum_{var}" for var in self.outcome_vars])}
-            FROM {self.table_name}
-            GROUP BY {", ".join(self.strata_cols)}
-            """
-        else:
-            # Cluster bootstrap - FIX
-            unique_groups = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_groups = [group[0] for group in unique_groups]
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT {", ".join(self.strata_cols)}, {self.cluster_col},
-                    COUNT(*) as count,
-                    {", ".join([f"SUM({var}) as sum_{var}" for var in self.outcome_vars])}
-                FROM {self.table_name}
-                GROUP BY {", ".join(self.strata_cols)}, {self.cluster_col}
-            )
-            SELECT {", ".join(self.strata_cols)},
-                SUM(gd.count * r.mult) as count,
-                {", ".join([f"SUM(gd.sum_{var} * r.mult) as sum_{var}" for var in self.outcome_vars])}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY {", ".join(self.strata_cols)}
-            """
-
-        for b in tqdm(range(self.n_bootstraps)):
-            resampled_rows = self.rng.choice(
-                unique_groups, size=len(unique_groups), replace=True
-            )
-            df_boot = pd.DataFrame(
-                self.conn.execute(
-                    self.bootstrap_query, [resampled_rows.tolist()]
-                ).fetchall()
-            )
-            df_boot.columns = (
-                self.strata_cols
-                + ["count"]
-                + [f"sum_{var}" for var in self.outcome_vars]
-            )
-            create_means = "\n".join(
-                [f"mean_{var} = sum_{var}/count" for var in self.outcome_vars]
-            )
-            df_boot.eval(create_means, inplace=True)
-
-            y, X, n = self.collect_data(data=df_boot)
-
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-            # else np.diag() fails if input is not at least 1-dim
-            vcov = np.cov(boot_coefs.T)
-            vcov = np.expand_dims(vcov, axis=0) if vcov.ndim == 0 else vcov
-
-        return vcov
+        return _ols_bootstrap(self)
 
     def summary(self):
         if self.n_bootstraps > 0 or (hasattr(self, "se") and self.se == "hc1"):
@@ -216,7 +108,6 @@ class DuckRegression(DuckReg):
                 "standard_error": np.sqrt(np.diag(self.vcov)),
             }
         return {"point_estimate": self.point_estimate}
-
 
 
 ################################################################################
@@ -311,6 +202,28 @@ def _weighted_poisson_irls(
     return beta
 
 
+def _multinomial_info(X, totals, probs):
+    """Fisher information for the nonbaseline classes of a multinomial logit."""
+    p = X.shape[1]
+    classes = probs.shape[1]
+    info = np.empty((classes * p, classes * p))
+    for k in range(classes):
+        rows = slice(k * p, (k + 1) * p)
+        for j in range(k + 1):
+            cols = slice(j * p, (j + 1) * p)
+            w = totals * probs[:, k] * (float(k == j) - probs[:, j])
+            block = X.T @ (w[:, None] * X)
+            info[rows, cols] = block
+            if j != k:
+                info[cols, rows] = block.T
+    return info
+
+
+def _multinomial_vcov(X, counts, beta):
+    probs = _softmax(np.c_[X @ beta.T, np.zeros(len(X))])[:, :-1]
+    return np.linalg.inv(_multinomial_info(X, counts.sum(axis=1), probs))
+
+
 def _multinomial_irls(
     X: np.ndarray,
     class_counts: np.ndarray,
@@ -328,12 +241,7 @@ def _multinomial_irls(
         eta = X @ beta.T
         probs = _softmax(np.c_[eta, np.zeros(G)])[:, :K1]
         score = (class_counts[:, :K1] - totals[:, None] * probs).T @ X
-        info = np.zeros((K1 * p, K1 * p))
-        for k in range(K1):
-            for l in range(K1):
-                w = totals * probs[:, k] * ((1.0 if k == l else 0.0) - probs[:, l])
-                block = X.T @ (w[:, None] * X)
-                info[k * p : (k + 1) * p, l * p : (l + 1) * p] = block
+        info = _multinomial_info(X, totals, probs)
         step = _solve_step(info, score.reshape(-1)).reshape(K1, p)
         max_step = np.max(np.abs(step))
         if max_step > 5:
@@ -348,7 +256,7 @@ def _multinomial_irls(
 X_MIN_PILOT = 200
 
 
-class _DuckCanonicalGLM(DuckReg):
+class _CanonicalGLM:
     """Compressed canonical-link GLM base class.
 
     The exact estimator runs IRLS on grouped sufficient statistics. The
@@ -361,7 +269,7 @@ class _DuckCanonicalGLM(DuckReg):
 
     def __init__(
         self,
-        db_name: str,
+        db_name: str | None,
         table_name: str,
         formula: str,
         seed: int,
@@ -395,48 +303,30 @@ class _DuckCanonicalGLM(DuckReg):
         self.outcome_var = lhs.strip()
         self.covars = [x.strip() for x in rhs.split("+") if x.strip()]
 
-    def prepare_data(self):
-        self.n_obs = self.conn.execute(
-            f"SELECT COUNT(*) FROM {self.table_name}"
-        ).fetchone()[0]
-
-    def compress_data(self):
-        group_by_cols = ", ".join(self.covars)
-        second_moment = ""
         if self.family == "poisson":
             # DuckDB identifiers are case-insensitive, including quoted names.
             used_names = {name.casefold() for name in self.covars} | {"count", "sum_y"}
             self._variance_column = "_duckreg_var_y"
             while self._variance_column.casefold() in used_names:
                 self._variance_column += "_"
-            second_moment = f", VAR_POP({self.outcome_var}) AS {self._variance_column}"
-        self.agg_query = f"""
-        SELECT {group_by_cols}, COUNT(*) AS count,
-               SUM({self.outcome_var}) AS sum_y{second_moment}
-        FROM {self.table_name}
-        GROUP BY {group_by_cols}
-        """
-        self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
+
+    def prepare_data(self):
+        """The compressed counts give the sample size without a separate scan."""
 
     def collect_data(self, data: pd.DataFrame):
-        X = _add_intercept(data[self.covars].values)
-        return X, data["sum_y"].values.astype(float), data["count"].values.astype(float)
+        X = _add_intercept(data[self.covars].to_numpy())
+        return X, data["sum_y"].to_numpy(dtype=float), data["count"].to_numpy(dtype=float)
 
     def _pilot_data(self):
         n = int(np.ceil(self.n_obs ** self.subsample_exponent))
         n = min(max(n, X_MIN_PILOT), self.n_obs)
         cols = [self.outcome_var] + self.covars
         fraction = min(1.0, n / max(self.n_obs, 1))
-        table = self.conn.table(self.table_name)
-        df = self.conn.to_pandas(
-            table.select(cols).sample(fraction, seed=self.seed).limit(n)
-        )
-        X = _add_intercept(df[self.covars].values)
-        y = df[self.outcome_var].values.astype(float)
-        return X, y, np.ones(len(df))
+        df = self._sample(cols, fraction, n)
+        X = _add_intercept(df[self.covars].to_numpy())
+        return X, df[self.outcome_var].to_numpy(dtype=float), np.ones(len(df))
 
-    def _score_info(self, beta: np.ndarray, data: pd.DataFrame | None = None):
-        X, y_sum, totals = self.collect_data(data if data is not None else self.df_compressed)
+    def _mean_info(self, X, totals, beta):
         if self.family == "logistic":
             mu = np.clip(_sigmoid(X @ beta), 1e-9, 1 - 1e-9)
             var = mu * (1 - mu)
@@ -445,43 +335,36 @@ class _DuckCanonicalGLM(DuckReg):
             var = mu
         else:
             raise ValueError("unknown family")
-        score = X.T @ (y_sum - totals * mu)
-        info = X.T @ ((totals * var)[:, None] * X)
-        return score, info
+        return mu, X.T @ ((totals * var)[:, None] * X)
+
+    def _score_info(self, beta: np.ndarray, data: pd.DataFrame | None = None):
+        X, y_sum, totals = self.collect_data(self.df_compressed if data is None else data)
+        mu, info = self._mean_info(X, totals, beta)
+        return X.T @ (y_sum - totals * mu), info
 
     def estimate(self):
-        X, y_sum, totals = self.collect_data(self.df_compressed)
+        solver = _weighted_logistic_irls if self.family == "logistic" else _weighted_poisson_irls
         if self.method == "irls":
-            if self.family == "logistic":
-                return _weighted_logistic_irls(X, y_sum, totals, self.max_iter, self.tol)
-            return _weighted_poisson_irls(X, y_sum, totals, self.max_iter, self.tol)
-
-        X0, y0, n0 = self._pilot_data()
-        if self.family == "logistic":
-            beta0 = _weighted_logistic_irls(X0, y0, n0, self.max_iter, self.tol)
-        else:
-            beta0 = _weighted_poisson_irls(X0, y0, n0, self.max_iter, self.tol)
-        score, info = self._score_info(beta0)
-        return beta0 + _solve_step(info, score)
+            return solver(*self.collect_data(self.df_compressed), self.max_iter, self.tol)
+        beta = solver(*self._pilot_data(), self.max_iter, self.tol)
+        score, info = self._score_info(beta)
+        return beta + _solve_step(info, score)
 
     def fit_vcov(self, robust: bool = False):
         """Compute model-based covariance, or rowwise HC0 if robust=True."""
-        _, info = self._score_info(self.point_estimate)
+        X, y_sum, totals = self.collect_data(self.df_compressed)
+        mu, info = self._mean_info(X, totals, self.point_estimate)
         bread = np.linalg.inv(info)
         if not robust:
             self.vcov = bread
         else:
-            X, y_sum, totals = self.collect_data(self.df_compressed)
+            # Within-cell scores can cancel even when their squares are large.
             if self.family == "logistic":
-                mu = np.clip(_sigmoid(X @ self.point_estimate), 1e-9, 1 - 1e-9)
-                # Counts of ones and zeros suffice for the sum of squared scores.
                 rss = y_sum * (1 - mu) ** 2 + (totals - y_sum) * mu**2
             else:
-                mu = np.exp(np.clip(X @ self.point_estimate, -30, 30))
                 # Center the second moment to avoid subtracting large raw moments.
                 var_y = self.df_compressed[self._variance_column].to_numpy(dtype=float)
                 rss = totals * (var_y + (y_sum / totals - mu) ** 2)
-            # Sum squared row residuals within cells, not squared cell residual sums.
             meat = X.T @ (rss[:, None] * X)
             self.vcov = bread @ meat @ bread
         return self.vcov
@@ -497,6 +380,28 @@ class _DuckCanonicalGLM(DuckReg):
         if hasattr(self, "vcov"):
             out["standard_error"] = np.sqrt(np.diag(self.vcov))
         return out
+
+
+class _DuckCanonicalGLM(_CanonicalGLM, DuckReg):
+    def compress_data(self):
+        group_by_cols = ", ".join(self.covars)
+        second_moment = ""
+        if self.family == "poisson":
+            second_moment = f", VAR_POP({self.outcome_var}) AS {self._variance_column}"
+        self.agg_query = f"""
+        SELECT {group_by_cols}, COUNT(*) AS count,
+               SUM({self.outcome_var}) AS sum_y{second_moment}
+        FROM {self.table_name}
+        GROUP BY {group_by_cols}
+        """
+        self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
+        self.n_obs = int(self.df_compressed["count"].sum())
+
+    def _sample(self, cols, fraction, n):
+        table = self.conn.table(self.table_name)
+        return self.conn.to_pandas(
+            table.select(cols).sample(fraction, seed=self.seed).limit(n)
+        )
 
 
 class DuckLogisticRegression(_DuckCanonicalGLM):
@@ -576,17 +481,7 @@ class DuckMultinomialLogisticRegression(DuckReg):
 
     def fit_vcov(self):
         X, counts = self.collect_data(self.df_compressed)
-        totals = counts.sum(axis=1)
-        G, p = X.shape
-        K1 = len(self.labels) - 1
-        eta = X @ self.point_estimate.T
-        probs = _softmax(np.c_[eta, np.zeros(G)])[:, :K1]
-        info = np.zeros((K1 * p, K1 * p))
-        for k in range(K1):
-            for l in range(K1):
-                w = totals * probs[:, k] * ((1.0 if k == l else 0.0) - probs[:, l])
-                info[k * p : (k + 1) * p, l * p : (l + 1) * p] = X.T @ (w[:, None] * X)
-        self.vcov = np.linalg.inv(info)
+        self.vcov = _multinomial_vcov(X, counts, self.point_estimate)
         return self.vcov
 
     def bootstrap(self):
@@ -672,41 +567,11 @@ class DuckPoissonMultinomialRegression(DuckReg):
         return {"point_estimate": self.point_estimate}
 
 
-
 ################################################################################
 
 
-class DuckDML(DuckReg):
-    def __init__(
-        self,
-        db_name: str,
-        table_name: str,
-        outcome_var: str,
-        treatment_var: Union[str, list[str]],
-        discrete_covars: list[str],
-        seed: int,
-        n_bootstraps: int = 200,
-        **kwargs,
-    ):
-        super().__init__(
-            db_name=db_name,
-            table_name=table_name,
-            seed=seed,
-            n_bootstraps=n_bootstraps,
-            **kwargs,
-        )
-        self.outcome_var = outcome_var
-        if isinstance(treatment_var, str):
-            self.treatment_vars = [treatment_var]
-        else:
-            self.treatment_vars = treatment_var
-        self.discrete_covars = discrete_covars
-
-    def prepare_data(self):
-        pass
-
-    def collect_data(self):
-        pass
+class DuckDML(_CompressedDML, DuckReg):
+    """Leave-one-out partialling out using SQL sufficient statistics."""
 
     def compress_data(self):
         y = self.outcome_var
@@ -715,7 +580,7 @@ class DuckDML(DuckReg):
 
         # Aggregations
         aggs = [
-            f"COUNT(*) as n_g",
+            "COUNT(*) as n_g",
             f"SUM({y}) as sum_y",
             f"SUM(POW({y}, 2)) as sum_y_sq",
         ]
@@ -739,195 +604,30 @@ class DuckDML(DuckReg):
         """
         self.df_compressed = self.conn.execute(self.agg_query).fetchdf()
 
-    def _calculate_beta_from_compressed(self, data: pd.DataFrame) -> np.ndarray:
-        if data.empty:
-            return np.full(len(self.treatment_vars), np.nan)
-
-        df = data
-        n_treat = len(self.treatment_vars)
-
-        n_g = df["n_g"].values
-        # Apply the N_g / (N_g - 1)^2 scaling factor from the LOO formula
-        weight = n_g / (n_g - 1) ** 2
-
-        # Construct S_X (n_groups x n_treat)
-        S_X = np.stack([df[f"sum_{x}"] for x in self.treatment_vars], axis=1)
-
-        # Construct S_Y (n_groups x 1)
-        S_Y = df[f"sum_y"].values.reshape(-1, 1)
-
-        # Construct S_XX (n_groups x n_treat x n_treat)
-        S_XX = np.zeros((len(df), n_treat, n_treat))
-        for i, x1 in enumerate(self.treatment_vars):
-            for j, x2 in enumerate(self.treatment_vars):
-                if j >= i:
-                    col = f"sum_{x1}_{x2}"
-                    # If we computed only upper triangular, we assume we can find it.
-                    S_XX[:, i, j] = df[col]
-                    S_XX[:, j, i] = df[col]
-
-        # Construct S_XY (n_groups x n_treat x 1)
-        S_XY = np.zeros((len(df), n_treat, 1))
-        for i, x in enumerate(self.treatment_vars):
-            col = f"sum_{self.outcome_var}_{x}"
-            S_XY[:, i, 0] = df[col]
-
-        # Broadcasting weights and n_g
-        w_reshaped = weight.reshape(-1, 1, 1)
-        n_g_reshaped = n_g.reshape(-1, 1, 1)
-
-        # Numerator (Total XTY): Sum over g of w * [n_g * S_XY - S_X * S_Y]
-        S_X_expanded = S_X.reshape(len(df), n_treat, 1)
-        S_Y_expanded = S_Y.reshape(len(df), 1, 1)
-        S_X_S_Y = S_X_expanded * S_Y_expanded
-
-        XTY_g = w_reshaped * (n_g_reshaped * S_XY - S_X_S_Y)
-        total_XTY = XTY_g.sum(axis=0)  # (n_treat, 1)
-
-        # Denominator (Total XTX): Sum over g of w * [n_g * S_XX - S_X * S_X^T]
-        S_X_outer = np.einsum("bi,bj->bij", S_X, S_X)
-
-        XTX_g = w_reshaped * (n_g_reshaped * S_XX - S_X_outer)
-        total_XTX = XTX_g.sum(axis=0)  # (n_treat, n_treat)
-
-        try:
-            beta_hat = np.linalg.solve(total_XTX, total_XTY).flatten()
-        except np.linalg.LinAlgError:
-            beta_hat = np.full(n_treat, np.nan)
-
-        return beta_hat
-
     def fit_vcov(self):
-        """
-        Compute analytic HC1 standard errors using compressed data.
-        Assumes homoskedasticity within strata to approximate the meat matrix.
-        """
+        """Approximate HC1 under homoskedasticity within each stratum."""
         self.se = "hc1"
         df = self.df_compressed
-        if df.empty:
-            self.vcov = np.full((len(self.treatment_vars), len(self.treatment_vars)), np.nan)
-            return
-
-        n_treat = len(self.treatment_vars)
-        n_g = df["n_g"].values
-        
-        # --- 1. Reconstruct S matrices ---
-        S_X = np.stack([df[f"sum_{x}"] for x in self.treatment_vars], axis=1)
-        S_Y = df[f"sum_y"].values.reshape(-1, 1)
-        S_Y_sq = df["sum_y_sq"].values.reshape(-1, 1)
-        
-        S_XX = np.zeros((len(df), n_treat, n_treat))
-        for i, x1 in enumerate(self.treatment_vars):
-            for j, x2 in enumerate(self.treatment_vars):
-                if j >= i:
-                    col = f"sum_{x1}_{x2}"
-                    S_XX[:, i, j] = df[col]
-                    S_XX[:, j, i] = df[col]
-
-        S_XY = np.zeros((len(df), n_treat, 1))
-        for i, x in enumerate(self.treatment_vars):
-            col = f"sum_{self.outcome_var}_{x}"
-            S_XY[:, i, 0] = df[col]
-
-        # --- 2. Compute Residual Cross-Products Q ---
-        # Factor from LOO derivation: N_g / (N_g - 1)^2
-        # Note: Q_WW is what we called M_XX_g before, but without the weight w_g?
-        # No, previously M_XX_g = w * (N * S_XX - S_X S_X'). 
-        # w = N / (N-1)^2.
-        # So Q_WW^(g) = sum_{i in g} tilde_W_i tilde_W_i' IS exactly M_XX_g.
-        
-        weight = n_g / (n_g - 1) ** 2
-        w_reshaped = weight.reshape(-1, 1, 1)
-        n_g_reshaped = n_g.reshape(-1, 1, 1)
-
-        # Q_WW (G, K, K) = sum tilde_W tilde_W'
-        S_X_outer = np.einsum("bi,bj->bij", S_X, S_X)
-        Q_WW = w_reshaped * (n_g_reshaped * S_XX - S_X_outer)
-        
-        # Q_XY (G, K, 1) = sum tilde_W tilde_Y
-        S_X_expanded = S_X.reshape(len(df), n_treat, 1)
-        S_Y_expanded = S_Y.reshape(len(df), 1, 1)
-        Q_XY = w_reshaped * (n_g_reshaped * S_XY - S_X_expanded * S_Y_expanded)
-        
-        # Q_YY (G, 1, 1) = sum tilde_Y^2
-        # Formula: w * (N * S_YY - S_Y^2)
-        S_Y_sq_expanded = S_Y_sq.reshape(len(df), 1, 1)
-        Q_YY = w_reshaped * (n_g_reshaped * S_Y_sq_expanded - S_Y_expanded**2)
-        
-        # --- 3. Point Estimate ---
-        total_XTX = Q_WW.sum(axis=0)
-        total_XTY = Q_XY.sum(axis=0)
-        
+        xtx, xty = self.collect_data()
+        k = len(self.treatment_vars)
         try:
-            bread = np.linalg.inv(total_XTX)
-            beta_hat = bread @ total_XTY
+            bread = np.linalg.inv(xtx.sum(axis=0))
         except np.linalg.LinAlgError:
-            self.vcov = np.full((n_treat, n_treat), np.nan)
+            self.vcov = np.full((k, k), np.nan)
             return
-        
-        self.point_estimate = beta_hat.flatten()
 
-        # --- 4. Compute Meat (Approximation) ---
-        # SSR_g = sum_{i in g} (tilde_Y_i - beta' tilde_W_i)^2
-        #       = Q_YY - 2 beta' Q_WY + beta' Q_WW beta
-        
-        beta_reshaped = beta_hat.reshape(1, n_treat, 1) # (1, K, 1)
-        
-        # Term 2: 2 * beta' * Q_XY
-        # Q_XY is (G, K, 1). beta is (1, K, 1).
-        # dot: (G, 1, K) @ (G, K, 1) -> (G, 1, 1) ?
-        # transpose Q_XY to (G, 1, K)
-        term2 = 2 * np.matmul(np.transpose(Q_XY, (0, 2, 1)), beta_reshaped) # (G, 1, 1)
-        
-        # Term 3: beta' * Q_WW * beta
-        # Q_WW is (G, K, K)
-        # beta' Q_WW -> (G, 1, K)
-        temp = np.matmul(np.transpose(beta_reshaped, (0, 2, 1)), Q_WW)
-        term3 = np.matmul(temp, beta_reshaped) # (G, 1, 1)
-        
-        SSR_g = Q_YY - term2 + term3 # (G, 1, 1)
-        
-        # Estimate sigma_g^2 = SSR_g / N_g
-        # (assuming homoskedasticity within group)
-        # Avoid division by zero if N_g=0 (unlikely due to having count>1)
-        sigma_sq_g = SSR_g / n_g_reshaped
-        
-        # Meat = sum_g (sigma_g^2 * Q_WW)
-        # Broadcast sigma_sq_g (G, 1, 1) against Q_WW (G, K, K)
-        weighted_Q_WW = sigma_sq_g * Q_WW
-        meat = weighted_Q_WW.sum(axis=0)
-        
-        # --- 5. Sandwich ---
-        self.vcov = bread @ meat @ bread
-        
-        # Finite sample correction n / (n-k)
-        N = n_g.sum()
-        K = n_treat
-        self.vcov *= (N / (N - K))
+        beta = bread @ xty.sum(axis=0)
+        self.point_estimate = beta
+        n = df["n_g"].to_numpy(dtype=float)
+        sum_y = df["sum_y"].to_numpy(dtype=float)
+        sum_y_sq = df["sum_y_sq"].to_numpy(dtype=float)
+        yty = n / (n - 1) ** 2 * (n * sum_y_sq - sum_y**2)
 
-    def estimate(self):
-        return self._calculate_beta_from_compressed(self.df_compressed)
-
-    def bootstrap(self):
-        """
-        Performs a cluster bootstrap by resampling the compressed groups.
-        This is equivalent to resampling clusters defined by unique combinations
-        of the discrete covariates.
-        """
-        n_groups = len(self.df_compressed)
-        n_treat = len(self.treatment_vars)
-        boot_coefs = np.zeros((self.n_bootstraps, n_treat))
-
-        for b in tqdm(range(self.n_bootstraps), desc="Bootstrapping"):
-            resampled_indices = self.rng.choice(n_groups, size=n_groups, replace=True)
-            df_boot = self.df_compressed.iloc[resampled_indices]
-            boot_coefs[b, :] = self._calculate_beta_from_compressed(df_boot)
-
-        self.vcov = np.cov(boot_coefs, rowvar=False)
-        # ensure vcov is 2D
-        if self.vcov.ndim == 0:
-            self.vcov = np.expand_dims(self.vcov, axis=0)
-        return self.vcov
+        # Reconstruct the sum of squared leave-one-out residuals in each cell.
+        rss = yty - 2 * (xty @ beta) + np.einsum("i,gij,j->g", beta, xtx, beta)
+        meat = np.einsum("g,gij->ij", rss / n, xtx)
+        total = n.sum()
+        self.vcov = (total / (total - k)) * (bread @ meat @ bread)
 
     def summary(self):
         if self.n_bootstraps > 0 or (hasattr(self, "se") and self.se == "hc1"):
@@ -936,8 +636,6 @@ class DuckDML(DuckReg):
                 "standard_error": np.sqrt(np.diag(self.vcov)),
             }
         return {"point_estimate": self.point_estimate}
-
-
 
 
 ################################################################################
@@ -969,185 +667,51 @@ class DuckMundlak(DuckReg):
         self.cluster_col = cluster_col
 
     def prepare_data(self):
-        # Step 1: Compute unit averages
-        self.unit_avg_query = f"""
-        CREATE TEMP TABLE unit_avgs AS
-        SELECT {self.unit_col},
-               {", ".join([f"AVG({cov}) AS avg_{cov}_unit" for cov in self.covariates])}
-        FROM {self.table_name}
-        GROUP BY {self.unit_col}
-        """
-        self.conn.execute(self.unit_avg_query)
-
-        # Step 2: Compute time averages (only if time_col is provided)
-        if self.time_col is not None:
-            self.time_avg_query = f"""
-            CREATE TEMP TABLE time_avgs AS
-            SELECT {self.time_col},
-                   {", ".join([f"AVG({cov}) AS avg_{cov}_time" for cov in self.covariates])}
-            FROM {self.table_name}
-            GROUP BY {self.time_col}
-            """
-            self.conn.execute(self.time_avg_query)
-
-        # Step 3: Create the design matrix
+        # Only the point estimate uses full-sample means. Keep them local
+        # to this query so that multiple fits can share one connection.
+        means = []
+        joins = []
+        columns = [f"t.{name}" for name in [self.outcome_var, *self.covariates]]
+        for kind, key in [("unit", self.unit_col), ("time", self.time_col)]:
+            if key is None:
+                continue
+            averages = [f"AVG({x}) AS avg_{x}_{kind}" for x in self.covariates]
+            means.append(
+                f"{kind}_avgs AS (SELECT {key}, {', '.join(averages)} "
+                f"FROM {self.table_name} GROUP BY {key})"
+            )
+            joins.append(f"JOIN {kind}_avgs ON t.{key} = {kind}_avgs.{key}")
+            columns.extend(f"{kind}_avgs.avg_{x}_{kind}" for x in self.covariates)
         self.design_matrix_query = f"""
-        CREATE TEMP TABLE design_matrix AS
-        SELECT
-            t.{self.unit_col},
-            {f"t.{self.time_col}," if self.time_col is not None else ""}
-            {f"t.{self.cluster_col}," if self.cluster_col and self.cluster_col != self.unit_col else ""}
-            t.{self.outcome_var},
-            {", ".join([f"t.{cov}" for cov in self.covariates])},
-            {", ".join([f"u.avg_{cov}_unit" for cov in self.covariates])}
-            {", " + ", ".join([f"tm.avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
+        WITH {", ".join(means)}
+        SELECT {", ".join(columns)}
         FROM {self.table_name} t
-        JOIN unit_avgs u ON t.{self.unit_col} = u.{self.unit_col}
-        {f"JOIN time_avgs tm ON t.{self.time_col} = tm.{self.time_col}" if self.time_col is not None else ""}
+        {" ".join(joins)}
         """
-        self.conn.execute(self.design_matrix_query)
+
+    @property
+    def rhs(self) -> list[str]:
+        return _mundlak_columns(self.covariates, self.time_col)
 
     def compress_data(self):
-        # Pre-compute column lists to avoid repeated operations
-        cov_cols = [f"{cov}" for cov in self.covariates]
-        unit_avg_cols = [f"avg_{cov}_unit" for cov in self.covariates]
-        time_avg_cols = (
-            [f"avg_{cov}_time" for cov in self.covariates]
-            if self.time_col is not None
-            else []
-        )
-
-        # Build SELECT and GROUP BY columns once
-        select_cols = cov_cols + unit_avg_cols + time_avg_cols
-        select_clause = ", ".join(select_cols)
-        group_by_clause = ", ".join(select_cols)
-
+        columns = ", ".join(self.rhs)
         self.compress_query = f"""
-        SELECT
-            {select_clause},
-            COUNT(*) as count,
-            SUM({self.outcome_var}) as sum_{self.outcome_var}
-        FROM design_matrix
-        GROUP BY {group_by_clause}
+        SELECT {columns}, COUNT(*) AS count, SUM({self.outcome_var}) AS sum_{self.outcome_var}
+        FROM ({self.design_matrix_query}) AS design_matrix
+        GROUP BY {columns}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
-
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        rhs = (
-            self.covariates
-            + [f"avg_{cov}_unit" for cov in self.covariates]
-            + (
-                [f"avg_{cov}_time" for cov in self.covariates]
-                if self.time_col is not None
-                else []
-            )
-        )
-
-        X = data[rhs].values
-        X = np.c_[np.ones(X.shape[0]), X]
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
-
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], self.rhs)
 
     def estimate(self):
         y, X, n = self.collect_data(data=self.df_compressed)
         return wls(X, y, n)
 
     def bootstrap(self):
-        rhs = (
-            self.covariates
-            + [f"avg_{cov}_unit" for cov in self.covariates]
-            + (
-                [f"avg_{cov}_time" for cov in self.covariates]
-                if self.time_col is not None
-                else []
-            )
-        )
-        boot_coefs = np.zeros((self.n_bootstraps, len(rhs) + 1))
-
-        if self.cluster_col is None:
-            # IID bootstrap
-            total_units = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.unit_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            self.bootstrap_query = f"""
-            SELECT
-                {", ".join([f"{cov}" for cov in self.covariates])},
-                {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM design_matrix
-            GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                        {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                        {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
-            """
-            total_samples = total_units
-        else:
-            # Cluster bootstrap
-            unique_clusters = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_clusters = [c[0] for c in unique_clusters]
-
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT
-                    {", ".join([f"{cov}" for cov in self.covariates])},
-                    {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                    {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
-                    {self.cluster_col},
-                    COUNT(*) as count,
-                    SUM({self.outcome_var}) as sum_{self.outcome_var}
-                FROM design_matrix
-                GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                         {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                         {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
-                         {self.cluster_col}
-            )
-            SELECT
-                {", ".join([f"{cov}" for cov in self.covariates])},
-                {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""},
-                SUM(gd.count * r.mult) as count,
-                SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY {", ".join([f"{cov}" for cov in self.covariates])},
-                     {", ".join([f"avg_{cov}_unit" for cov in self.covariates])}
-                     {", " + ", ".join([f"avg_{cov}_time" for cov in self.covariates]) if self.time_col is not None else ""}
-            """
-            total_samples = unique_clusters
-
-        for b in tqdm(range(self.n_bootstraps)):
-            resampled_samples = self.rng.choice(
-                total_samples, size=len(total_samples), replace=True
-            )
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_samples.tolist()]
-            ).fetchdf()
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
-
-            y, X, n = self.collect_data(data=df_boot)
-
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-        return np.cov(boot_coefs.T)
+        return _panel_bootstrap(self, self.covariates)
 
 
 ################################################################################
@@ -1182,7 +746,7 @@ class DuckMundlakEventStudy(DuckReg):
         self.post_treatment_dummies = None
         self.transformed_query = None
         self.compression_query = None
-        self.cluster_col = cluster_col
+        self.cluster_col = cluster_col or unit_col
         self.pre_treat_interactions = pre_treat_interactions
 
     @staticmethod
@@ -1299,118 +863,30 @@ class DuckMundlakEventStudy(DuckReg):
         """
 
         self.df_compressed = self.conn.execute(self.compression_query).fetchdf()
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
         # Store for later use
         self.rhs_cols = rhs_cols
 
-    def collect_data(self, data):
-        self._rhs_list = self.rhs_cols
-        X = data[self._rhs_list].values
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
+    def collect_data(self, data: pd.DataFrame):
+        return _linear_data(
+            data, [self.outcome_var], self.rhs_cols, include_intercept=False
+        )
 
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-        return y, X, n
-
-    def _event_study_from_res(self, res):
-        event_study_coefs = {}
-        for cohort in self.cohorts:
-            cohort_name = str(cohort)
-            reference_period = self._reference_period(cohort)
-            estimates = []
-            index = []
-            for i in range(self.num_periods + 1):
-                name = f"treatment_time_{cohort_name}_{i}"
-                index.append(name)
-                if i == reference_period:
-                    estimates.append(0.0)
-                else:
-                    estimates.append(float(res.loc[name, "est"]))
-            event_study_coefs[cohort_name] = pd.DataFrame(
-                {"est": estimates}, index=index
-            )
-        return event_study_coefs
+    def _event_study_from_compressed(self, data: pd.DataFrame) -> dict[str, pd.DataFrame]:
+        y, X, n = self.collect_data(data)
+        return _event_estimates(
+            wls(X, y, n), self.rhs_cols, self.cohorts, int(self.num_periods) + 1
+        )
 
     def estimate(self):
-        y, X, n = self.collect_data(data=self.df_compressed)
-        coef = wls(X, y, n)
-        res = pd.DataFrame(
-            {
-                "est": coef.squeeze(),
-            },
-            index=self._rhs_list,
-        )
-        return self._event_study_from_res(res)
+        return self._event_study_from_compressed(self.df_compressed)
 
     def bootstrap(self):
-        # list all clusters
-        unique_clusters = self.conn.execute(
-            f"{self.design_matrix_cte} SELECT DISTINCT {self.cluster_col} FROM transformed_panel_data"
-        ).fetchall()
-        unique_clusters = [c[0] for c in unique_clusters]
-
-        boot_coefs = {str(cohort): [] for cohort in self.cohorts}
-        
-        rhs_clause = ", ".join(self.rhs_cols)
-        
-        self.bootstrap_query = f"""
-        {self.design_matrix_cte},
-        resampled AS (
-            SELECT cluster_id, COUNT(*) as mult
-            FROM (SELECT unnest(?) as cluster_id)
-            GROUP BY cluster_id
-        ),
-        grouped_data AS (
-            SELECT
-                {rhs_clause}, {self.cluster_col},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM transformed_panel_data
-            GROUP BY {rhs_clause}, {self.cluster_col}
+        table = self.backend.sql(
+            f"{self.design_matrix_cte} SELECT * FROM transformed_panel_data"
         )
-        SELECT
-            {rhs_clause},
-            SUM(gd.count * r.mult) as count,
-            SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-        FROM grouped_data gd
-        JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-        GROUP BY {rhs_clause}
-        """
-
-        # bootstrap loop
-        for _ in tqdm(range(self.n_bootstraps)):
-            resampled_clusters = self.rng.choice(
-                unique_clusters, size=len(unique_clusters), replace=True
-            )
-            
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_clusters.tolist()]
-            ).fetchdf()
-            
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
-
-            y, X, n = self.collect_data(data=df_boot)
-            coef = wls(X, y, n)
-            res = pd.DataFrame(
-                {
-                    "est": coef.squeeze(),
-                },
-                index=self._rhs_list,
-            )
-            for c, event_study_coefs in self._event_study_from_res(res).items():
-                boot_coefs[c].append(event_study_coefs.values.flatten())
-
-        # Calculate the covariance matrix for each cohort
-        bootstrap_cov_matrix = {
-            cohort: np.cov(np.array(coefs).T) for cohort, coefs in boot_coefs.items()
-        }
-        return bootstrap_cov_matrix
+        return _event_bootstrap(self, table)
 
     def summary(self) -> dict:
         """Summary of event study regression (overrides the parent class method)
@@ -1461,47 +937,24 @@ class DuckDoubleDemeaning(DuckReg):
         self.cluster_col = cluster_col
 
     def prepare_data(self):
-        # Compute overall mean
-        self.overall_mean_query = f"""
-        CREATE TEMP TABLE overall_mean AS
-        SELECT AVG({self.treatment_var}) AS mean_{self.treatment_var}
-        FROM {self.table_name}
-        """
-        self.conn.execute(self.overall_mean_query)
-
-        # Compute unit means
-        self.unit_mean_query = f"""
-        CREATE TEMP TABLE unit_means AS
-        SELECT {self.unit_col}, AVG({self.treatment_var}) AS mean_{self.treatment_var}_unit
-        FROM {self.table_name}
-        GROUP BY {self.unit_col}
-        """
-        self.conn.execute(self.unit_mean_query)
-
-        # Compute time means
-        self.time_mean_query = f"""
-        CREATE TEMP TABLE time_means AS
-        SELECT {self.time_col}, AVG({self.treatment_var}) AS mean_{self.treatment_var}_time
-        FROM {self.table_name}
-        GROUP BY {self.time_col}
-        """
-        self.conn.execute(self.time_mean_query)
-
-        # Create double-demeaned variables
+        x = self.treatment_var
         self.double_demean_query = f"""
-        CREATE TEMP TABLE double_demeaned AS
-        SELECT
-            t.{self.unit_col},
-            t.{self.time_col},
-            {f"t.{self.cluster_col}," if self.cluster_col and self.cluster_col != self.unit_col else ""}
-            t.{self.outcome_var},
-            t.{self.treatment_var} - um.mean_{self.treatment_var}_unit - tm.mean_{self.treatment_var}_time + om.mean_{self.treatment_var} AS ddot_{self.treatment_var}
+        WITH unit_means AS (
+            SELECT {self.unit_col}, AVG({x}) AS unit_mean
+            FROM {self.table_name} GROUP BY {self.unit_col}
+        ), time_means AS (
+            SELECT {self.time_col}, AVG({x}) AS time_mean
+            FROM {self.table_name} GROUP BY {self.time_col}
+        ), overall AS (
+            SELECT AVG({x}) AS grand_mean FROM {self.table_name}
+        )
+        SELECT t.{self.outcome_var},
+               t.{x} - u.unit_mean - p.time_mean + o.grand_mean AS ddot_{x}
         FROM {self.table_name} t
-        JOIN unit_means um ON t.{self.unit_col} = um.{self.unit_col}
-        JOIN time_means tm ON t.{self.time_col} = tm.{self.time_col}
-        CROSS JOIN overall_mean om
+        JOIN unit_means u ON t.{self.unit_col} = u.{self.unit_col}
+        JOIN time_means p ON t.{self.time_col} = p.{self.time_col}
+        CROSS JOIN overall o
         """
-        self.conn.execute(self.double_demean_query)
 
     def compress_data(self):
         self.compress_query = f"""
@@ -1509,95 +962,18 @@ class DuckDoubleDemeaning(DuckReg):
             ddot_{self.treatment_var},
             COUNT(*) as count,
             SUM({self.outcome_var}) as sum_{self.outcome_var}
-        FROM double_demeaned
+        FROM ({self.double_demean_query}) AS double_demeaned
         GROUP BY ddot_{self.treatment_var}
         """
         self.df_compressed = self.conn.execute(self.compress_query).fetchdf()
-        self.df_compressed[f"mean_{self.outcome_var}"] = (
-            self.df_compressed[f"sum_{self.outcome_var}"] / self.df_compressed["count"]
-        )
+        _add_outcome_means(self.df_compressed, [self.outcome_var])
 
     def collect_data(self, data: pd.DataFrame):
-        X = data[f"ddot_{self.treatment_var}"].values
-        X = np.c_[np.ones(X.shape[0]), X]
-        y = data[f"mean_{self.outcome_var}"].values
-        n = data["count"].values
-        y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
-
-        return y, X, n
+        return _linear_data(data, [self.outcome_var], [f"ddot_{self.treatment_var}"])
 
     def estimate(self):
         y, X, n = self.collect_data(data=self.df_compressed)
         return wls(X, y, n)
 
     def bootstrap(self):
-        boot_coefs = np.zeros((self.n_bootstraps, 2))  # Intercept and treatment effect
-
-        if self.cluster_col is None:
-            total_units = self.conn.execute(
-                f"SELECT COUNT(DISTINCT {self.unit_col}) FROM {self.table_name}"
-            ).fetchone()[0]
-            self.bootstrap_query = f"""
-            SELECT
-                ddot_{self.treatment_var},
-                COUNT(*) as count,
-                SUM({self.outcome_var}) as sum_{self.outcome_var}
-            FROM double_demeaned
-            WHERE {self.unit_col} IN (SELECT unnest((?)))
-            GROUP BY ddot_{self.treatment_var}
-            """
-        else:
-            unique_clusters = self.conn.execute(
-                f"SELECT DISTINCT {self.cluster_col} FROM {self.table_name}"
-            ).fetchall()
-            unique_clusters = [c[0] for c in unique_clusters]
-            self.bootstrap_query = f"""
-            WITH resampled AS (
-                SELECT cluster_id, COUNT(*) as mult
-                FROM (SELECT unnest(?) as cluster_id)
-                GROUP BY cluster_id
-            ),
-            grouped_data AS (
-                SELECT
-                    ddot_{self.treatment_var}, {self.cluster_col},
-                    COUNT(*) as count,
-                    SUM({self.outcome_var}) as sum_{self.outcome_var}
-                FROM double_demeaned
-                GROUP BY ddot_{self.treatment_var}, {self.cluster_col}
-            )
-            SELECT
-                ddot_{self.treatment_var},
-                SUM(gd.count * r.mult) as count,
-                SUM(gd.sum_{self.outcome_var} * r.mult) as sum_{self.outcome_var}
-            FROM grouped_data gd
-            JOIN resampled r ON gd.{self.cluster_col} = r.cluster_id
-            GROUP BY ddot_{self.treatment_var}
-            """
-
-        for b in tqdm(range(self.n_bootstraps)):
-            if self.cluster_col is None:
-                resampled_units = self.rng.choice(
-                    total_units, size=total_units, replace=True
-                )
-            else:
-                resampled_clusters = self.rng.choice(
-                    unique_clusters, size=len(unique_clusters), replace=True
-                )
-                resampled_units = resampled_clusters
-
-            df_boot = self.conn.execute(
-                self.bootstrap_query, [resampled_units.tolist()]
-            ).fetchdf()
-            df_boot[f"mean_{self.outcome_var}"] = (
-                df_boot[f"sum_{self.outcome_var}"] / df_boot["count"]
-            )
-
-            y, X, n = self.collect_data(data=df_boot)
-
-            boot_coefs[b, :] = wls(X, y, n).flatten()
-
-        return np.cov(boot_coefs.T)
-
-
-################################################################################
+        return _panel_bootstrap(self, [self.treatment_var], demean=True)

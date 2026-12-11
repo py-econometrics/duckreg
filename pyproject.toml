@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "duckreg"
-version = "0.4.2"
+version = "0.4.3"
 description = "Compressed regression estimators for Ibis-compatible database backends"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,8 +26,9 @@ dependencies = [
   "pandas",
   "tqdm",
   "ibis-framework[duckdb]",
-    # Ibis 12's DuckDB backend still uses APIs removed in DuckDB 2.
-    "duckdb<2",
+  # Ibis 12 uses APIs removed in DuckDB 2 and SQLGlot 30.18.
+  "duckdb<2",
+  "sqlglot<30.18",
 ]
 
 [project.optional-dependencies]

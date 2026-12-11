@@ -63,3 +63,52 @@ def test_duck_regression_accepts_ibis_backend_connection(tmp_path):
     expected = np.linalg.lstsq(X, df["Y"].values, rcond=None)[0]
     np.testing.assert_allclose(model.point_estimate, expected)
     assert "data" in con.list_tables()
+
+
+def test_queries_can_be_called_before_and_after_compression():
+    model = DuckRegression(":memory:", "data", "Y ~ D", None, 42, n_bootstraps=0)
+    model.conn.execute("CREATE TABLE data AS SELECT 1 AS y, 0 AS d")
+    assert model.queries() == {}
+    model.fit()
+    assert model.queries() == {"agg_query": model.agg_query}
+    assert model.queries() == {"agg_query": model.agg_query}
+
+
+@pytest.mark.parametrize("ownership", ["owned", "keep_open", "borrowed"])
+def test_fit_respects_connection_ownership_on_failure(monkeypatch, ownership):
+    backend = ibis.duckdb.connect() if ownership == "borrowed" else None
+    model = DuckRegression(
+        None,
+        "missing",
+        "Y ~ D",
+        None,
+        42,
+        connection=backend,
+        keep_connection_open=ownership == "keep_open",
+    )
+    closed = []
+    monkeypatch.setattr(model.conn, "close", lambda: closed.append(True))
+
+    def fail():
+        raise ValueError("compression failed")
+
+    monkeypatch.setattr(model, "compress_data", fail)
+    try:
+        with pytest.raises(ValueError, match="compression failed"):
+            model.fit()
+        assert closed == ([True] if ownership == "owned" else [])
+    finally:
+        model.backend.disconnect()
+
+
+@pytest.mark.parametrize("estimator", [DuckRegression, duckreg.DBRegression])
+def test_integer_outcomes_and_similarly_named_covariates(estimator):
+    model = estimator(":memory:", "data", "Y ~ mean_Y_lag", None, 42, n_bootstraps=0)
+    model.conn.execute(
+        "CREATE TABLE data AS SELECT * FROM "
+        "(VALUES (1, 0), (3, 0), (4, 1), (6, 1)) AS t(Y, mean_Y_lag)"
+    )
+    model.fit()
+    np.testing.assert_allclose(model.point_estimate, [2, 3])
+    model.fit_vcov()
+    np.testing.assert_allclose(model.vcov, [[1, -1], [-1, 2]])

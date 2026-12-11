@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from duckreg.dbreg import DBLogisticRegression, DBPoissonRegression
 from duckreg.estimators import (
     DuckLogisticRegression,
     DuckMultinomialLogisticRegression,
@@ -26,6 +27,8 @@ def _write_db(tmp_path, df, table="data"):
     return db_path
 
 
+@pytest.mark.parametrize("method", ["irls", "one_step"])
+@pytest.mark.parametrize("backend", ["sql", "ibis"])
 @pytest.mark.parametrize(
     ("estimator", "covariate", "first_cell", "second_cell", "expected_hc0"),
     [
@@ -44,19 +47,25 @@ def _write_db(tmp_path, df, table="data"):
     ids=["logistic", "poisson", "poisson-alias", "poisson-casefold-alias"],
 )
 def test_canonical_glm_hc0_retains_within_cell_variation(
-    tmp_path, estimator, covariate, first_cell, second_cell, expected_hc0
+    tmp_path, estimator, covariate, first_cell, second_cell, expected_hc0, backend, method
 ):
     # Both cells have zero summed score, but individual scores need not be zero.
     df = pd.DataFrame({"y": first_cell + second_cell, covariate: [0] * 4 + [1] * 4})
+    if backend == "ibis":
+        estimator = {
+            DuckLogisticRegression: DBLogisticRegression,
+            DuckPoissonRegression: DBPoissonRegression,
+        }[estimator]
     model = estimator(
         db_name=_write_db(tmp_path, df),
         table_name="data",
         formula=f"y ~ {covariate}",
         seed=123,
-        method="irls",
+        method=method,
         n_bootstraps=0,
     )
     model.fit()
+    assert model.n_obs == len(df)
     assert len(model.df_compressed) == 2
     np.testing.assert_allclose(model.point_estimate, np.zeros(2), atol=1e-10)
     np.testing.assert_allclose(model.fit_vcov(robust=True), expected_hc0, atol=1e-10)
@@ -81,7 +90,8 @@ def _assert_expanded_glm_covariances(model, X, y):
     np.testing.assert_array_equal(model.point_estimate, beta)
 
 
-def test_logistic_regression_matches_uncompressed_irls(tmp_path):
+@pytest.mark.parametrize("estimator", [DuckLogisticRegression, DBLogisticRegression])
+def test_logistic_regression_matches_uncompressed_irls(tmp_path, estimator):
     rng = np.random.default_rng(123)
     n = 5000
     x1 = rng.integers(0, 4, n)
@@ -92,7 +102,7 @@ def test_logistic_regression_matches_uncompressed_irls(tmp_path):
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
     db_path = _write_db(tmp_path, df)
 
-    model = DuckLogisticRegression(
+    model = estimator(
         db_name=db_path,
         table_name="data",
         formula="y ~ x1 + x2",
@@ -110,7 +120,8 @@ def test_logistic_regression_matches_uncompressed_irls(tmp_path):
     assert model.df_compressed["count"].sum() == n
 
 
-def test_poisson_regression_matches_uncompressed_irls(tmp_path):
+@pytest.mark.parametrize("estimator", [DuckPoissonRegression, DBPoissonRegression])
+def test_poisson_regression_matches_uncompressed_irls(tmp_path, estimator):
     rng = np.random.default_rng(456)
     n = 5000
     x1 = rng.integers(0, 5, n)
@@ -120,7 +131,7 @@ def test_poisson_regression_matches_uncompressed_irls(tmp_path):
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
     db_path = _write_db(tmp_path, df)
 
-    model = DuckPoissonRegression(
+    model = estimator(
         db_name=db_path,
         table_name="data",
         formula="y ~ x1 + x2",
@@ -168,6 +179,12 @@ def test_multinomial_logistic_regression_matches_uncompressed_irls(tmp_path):
     counts = np.column_stack([(y == label).astype(float) for label in ["a", "b", "c"]])
     expected = _multinomial_irls(X, counts)
     np.testing.assert_allclose(model.point_estimate, expected, rtol=1e-8, atol=1e-8)
+    # Build the information directly from the individual class probabilities.
+    fitted = np.exp(np.c_[X @ model.point_estimate.T, np.zeros(n)])
+    p = (fitted / fitted.sum(axis=1, keepdims=True))[:, :-1]
+    blocks = np.array([np.diag(row) - np.outer(row, row) for row in p])
+    info = np.einsum("nij,na,nb->iajb", blocks, X, X).reshape(6, 6)
+    np.testing.assert_allclose(model.vcov, np.linalg.inv(info), rtol=1e-9, atol=1e-12)
     assert model.summary()["standard_error"].shape == (2, 3)
     assert model.df_compressed["count"].sum() == n
 

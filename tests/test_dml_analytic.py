@@ -1,66 +1,38 @@
-
 import numpy as np
 import pandas as pd
-import duckdb
+
 from duckreg.estimators import DuckDML
-import pytest
+from tests.utils import create_duckdb_database
 
-def test_dml_analytic_vcov():
-    # Generate synthetic data
-    np.random.seed(42)
-    n = 10000
-    n_towns = 10
-    
-    df = pd.DataFrame({
-        'town_id': np.random.randint(0, n_towns, n),
-    })
-    
-    # Treatment X
-    df['X'] = np.random.randn(n) + 0.5 * df['town_id']
-    # Outcome Y
-    df['Y'] = 2.0 * df['X'] + df['town_id'] + np.random.randn(n)
-    
-    db_name = "test_analytic.db"
-    con = duckdb.connect(db_name)
-    con.register('df', df)
-    con.execute("CREATE TABLE data AS SELECT * FROM df")
-    con.close()
-    
-    try:
-        dml = DuckDML(
-            db_name=db_name,
-            table_name="data",
-            outcome_var='Y',
-            treatment_var='X',
-            discrete_covars=['town_id'],
-            seed=42,
-            n_bootstraps=0 # No bootstrap
-        )
-        
-        # Run standard fit pipeline
-        dml.fit()
-        
-        # Now calculate analytic vcov
-        dml.fit_vcov()
-        
-        print("Point estimate:", dml.point_estimate)
-        print("Analytic VCOV:", dml.vcov)
-        
-        # Basic check: SE should be small but positive
-        se = np.sqrt(dml.vcov[0,0])
-        assert se > 0
-        assert se < 0.1 # given N=10000
-        
-        # Check summary
-        summ = dml.summary()
-        print("Summary:", summ)
-        assert 'standard_error' in summ
-        assert np.isclose(summ['standard_error'][0], se)
-        
-    finally:
-        import os
-        if os.path.exists(db_name):
-            os.remove(db_name)
 
-if __name__ == "__main__":
-    test_dml_analytic_vcov()
+def test_dml_analytic_vcov(tmp_path):
+    rng = np.random.default_rng(42)
+    n = 10_000
+    df = pd.DataFrame({"town_id": rng.integers(0, 10, n)})
+    df["X"] = rng.standard_normal(n) + 0.5 * df["town_id"]
+    df["Y"] = 2.0 * df["X"] + df["town_id"] + rng.standard_normal(n)
+
+    model = DuckDML(
+        db_name=create_duckdb_database(df, tmp_path / "analytic.db"),
+        table_name="data",
+        outcome_var="Y",
+        treatment_var="X",
+        discrete_covars=["town_id"],
+        seed=42,
+        n_bootstraps=0,
+    )
+    model.fit()
+    model.fit_vcov()
+
+    # Reconstruct leave-one-out residuals from individual observations.
+    groups = df.groupby("town_id")
+    size = groups["X"].transform("size")
+    x = (df["X"] - groups["X"].transform("mean")) * size / (size - 1)
+    y = (df["Y"] - groups["Y"].transform("mean")) * size / (size - 1)
+    beta = (x @ y) / (x @ x)
+    # The analytic approximation uses one residual variance per town.
+    variance = (y - beta * x).pow(2).groupby(df["town_id"]).transform("mean")
+    hc1 = n / (n - 1) * (variance @ x.pow(2)) / (x @ x) ** 2
+    np.testing.assert_allclose(model.point_estimate, [beta])
+    np.testing.assert_allclose(model.vcov, [[hc1]])
+    np.testing.assert_allclose(model.summary()["standard_error"], [np.sqrt(hc1)])

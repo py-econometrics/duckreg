@@ -87,6 +87,35 @@ $$
 
 All the above regressions are run in compressed fashion through the configured Ibis backend. Formula-level fixed effects are not part of `DuckRegression`; use the panel-specific `DuckMundlak` or `DuckDoubleDemeaning` estimators for fixed-effect style designs.
 
+### Bootstrap standard errors
+
+For OLS, pass `cluster_col=None` or `cluster_col=""` to resample individual
+observations. For Mundlak and double demeaning, the same settings resample whole
+units. Specify a cluster column to draw all observations in each sampled cluster
+together. A cluster drawn twice contributes twice, including when computing the
+panel means for that draw.
+
+Set `n_bootstraps=0` to skip resampling or use at least two draws to estimate a
+covariance matrix. For example, with 500 draws and `seed=42`, the following fits
+a two-way Mundlak model with a unit bootstrap.
+
+```python
+from duckreg import DuckMundlak
+
+model = DuckMundlak(
+    "panel.db", "data", "Y", ["D"], unit_col="unit", time_col="period",
+    seed=42, n_bootstraps=500,
+)
+model.fit()
+model.summary()["standard_error"]
+```
+
+Seeded draws use sorted cluster or unit IDs. For observation draws, `rowid_col`
+sets the ordering key. When a table or view has no explicit `rowid` column, the
+default orders by the regressors and outcomes. The database applies the draw
+weights and returns compressed cells. Python needs space for the multiplicities
+of at least one draw, which can be large for an observation bootstrap.
+
 ### Publishing a release
 
 To release a patch, run `uv version --bump patch --no-sync` and include both `pyproject.toml` and `uv.lock` in your pull request. Use `--bump minor` or `--bump major` for a larger release.

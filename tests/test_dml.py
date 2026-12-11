@@ -1,107 +1,90 @@
-
-import pytest
 import numpy as np
 import pandas as pd
-import duckdb
-import os
-from duckreg.estimators import DuckDML
+import pytest
+
+from duckreg import DBDML, DuckDML
+from tests.utils import create_duckdb_database
+
 
 def generate_data_multivariate(n, n_towns, n_days, true_betas, seed=None):
-    if seed is not None:
-        np.random.seed(seed)
+    rng = np.random.default_rng(seed)
 
-    df = pd.DataFrame({
-        'town_id': np.random.randint(0, n_towns, n),
-        'day_id': np.random.randint(0, n_days, n),
-    })
+    df = pd.DataFrame(
+        {
+            "town_id": rng.integers(0, n_towns, n),
+            "day_id": rng.integers(0, n_days, n),
+        }
+    )
 
     # Nonlinear function of covariates
-    g_z = 0.5 * df['town_id'] + 0.01 * df['day_id'] * df['town_id'] + np.sin(df['day_id'])
+    g_z = (
+        0.5 * df["town_id"] + 0.01 * df["day_id"] * df["town_id"] + np.sin(df["day_id"])
+    )
 
     # Treatment correlated with fixed effects and each other
-    df['X1'] = 0.2 * df['town_id'] + 0.1 * df['day_id'] + np.random.randn(n)
-    df['X2'] = 0.3 * df['town_id'] - 0.05 * df['day_id'] + 0.5 * df['X1'] + np.random.randn(n)
+    df["X1"] = 0.2 * df["town_id"] + 0.1 * df["day_id"] + rng.standard_normal(n)
+    df["X2"] = (
+        0.3 * df["town_id"]
+        - 0.05 * df["day_id"]
+        + 0.5 * df["X1"]
+        + rng.standard_normal(n)
+    )
 
     # Errors
-    errors = np.random.normal(0, 2, n)
+    errors = rng.normal(0, 2, n)
 
-    df['Y'] = true_betas[0] * df['X1'] + true_betas[1] * df['X2'] + g_z + errors
+    df["Y"] = true_betas[0] * df["X1"] + true_betas[1] * df["X2"] + g_z + errors
     return df
 
-@pytest.fixture
-def dml_db():
-    db_name = "test_dml_pytest.db"
-    if os.path.exists(db_name):
-        os.remove(db_name)
-    yield db_name
-    if os.path.exists(db_name):
-        os.remove(db_name)
 
-def test_dml_multivariate(dml_db):
-    n = 10000
-    n_towns = 50
-    n_days = 20
-    true_betas = [1.5, -0.8]
-    n_bootstraps = 10  # Low for speed in tests
-    
-    df = generate_data_multivariate(n, n_towns, n_days, true_betas, seed=42)
-    
-    con = duckdb.connect(dml_db)
-    con.register('df_pandas', df)
-    con.execute("CREATE TABLE data AS SELECT * FROM df_pandas")
-    con.close()
-    
-    dml = DuckDML(
-        db_name=dml_db,
+@pytest.mark.parametrize("estimator", [DuckDML, DBDML])
+@pytest.mark.parametrize(
+    ("treatments", "true_betas"),
+    [("X1", [1.5, 0.0]), (["X1", "X2"], [1.5, -0.8])],
+)
+def test_dml(tmp_path, treatments, true_betas, estimator):
+    df = generate_data_multivariate(10_000, 50, 20, true_betas, seed=42)
+    model = estimator(
+        db_name=create_duckdb_database(df, tmp_path / "dml.db"),
         table_name="data",
-        outcome_var='Y',
-        treatment_var=['X1', 'X2'],
-        discrete_covars=['town_id', 'day_id'],
+        outcome_var="Y",
+        treatment_var=treatments,
+        discrete_covars=["town_id", "day_id"],
         seed=42,
-        n_bootstraps=n_bootstraps
+        n_bootstraps=10,
     )
-    
-    dml.fit()
-    res = dml.summary()
-    
-    estimates = res['point_estimate']
-    
-    # Check if estimates are reasonable (atol=0.2 for small N/sim)
-    np.testing.assert_allclose(estimates, true_betas, atol=0.2)
-    
-    # Check shapes
-    assert len(estimates) == 2
-    assert res['standard_error'].shape == (2,) # diagonal
-    # Actually summary returns sqrt(diag(vcov)), so it's 1D array
-    
-def test_dml_univariate(dml_db):
-    n = 10000
-    n_towns = 50
-    n_days = 20
-    true_betas = [1.5, 0.0] # Use X1 only
-    n_bootstraps = 10
-    
-    df = generate_data_multivariate(n, n_towns, n_days, true_betas, seed=42)
-    
-    con = duckdb.connect(dml_db)
-    con.register('df_pandas', df)
-    con.execute("CREATE TABLE data AS SELECT * FROM df_pandas")
-    con.close()
-    
-    dml = DuckDML(
-        db_name=dml_db,
-        table_name="data",
-        outcome_var='Y',
-        treatment_var='X1', # String input
-        discrete_covars=['town_id', 'day_id'],
-        seed=42,
-        n_bootstraps=n_bootstraps
+    model.fit()
+    result = model.summary()
+    expected = true_betas[:1] if isinstance(treatments, str) else true_betas
+    np.testing.assert_allclose(result["point_estimate"], expected, atol=0.2)
+    assert np.isfinite(result["standard_error"]).all()
+    assert result["standard_error"].shape == (len(expected),)
+    assert model.vcov.shape == (len(expected), len(expected))
+
+
+@pytest.mark.parametrize("estimator", [DuckDML, DBDML])
+def test_dml_bootstrap_matches_resampling_individual_strata(tmp_path, estimator):
+    df = generate_data_multivariate(96, 6, 2, [1.5, -0.8], seed=8)
+    model = estimator(
+        create_duckdb_database(df, tmp_path / "resample.db"),
+        "data",
+        "Y",
+        ["X1", "X2"],
+        ["town_id"],
+        4,
+        n_bootstraps=12,
     )
-    
-    dml.fit()
-    res = dml.summary()
-    
-    estimates = res['point_estimate']
-    
-    np.testing.assert_allclose(estimates, [1.5], atol=0.2)
-    assert len(estimates) == 1
+    model.fit()
+
+    # Replay the seeded draws on the original observations in stratum order.
+    residuals = []
+    for town in sorted(df["town_id"].unique()):
+        rows = df.loc[df["town_id"] == town, ["X1", "X2", "Y"]].to_numpy()
+        residuals.append((rows - rows.mean(axis=0)) * len(rows) / (len(rows) - 1))
+    estimates = []
+    rng = np.random.default_rng(4)
+    for _ in range(model.n_bootstraps):
+        sampled = rng.choice(len(residuals), size=len(residuals), replace=True)
+        draw = np.vstack([residuals[i] for i in sampled])
+        estimates.append(np.linalg.lstsq(draw[:, :2], draw[:, 2], rcond=None)[0])
+    np.testing.assert_allclose(model.vcov, np.cov(np.array(estimates).T), atol=1e-12)
