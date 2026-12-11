@@ -680,6 +680,7 @@ dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pandas" },
+    { name = "sqlglot" },
     { name = "tqdm" },
 ]
 
@@ -725,6 +726,7 @@ requires-dist = [
     { name = "pyfixest", marker = "extra == 'test'" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "scipy", marker = "extra == 'test'" },
+    { name = "sqlglot", specifier = "<30.18" },
     { name = "tqdm" },
 ]
 provides-extras = ["databricks", "duckdb", "postgres", "snowflake", "test"]
