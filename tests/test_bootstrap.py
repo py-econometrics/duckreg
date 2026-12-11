@@ -239,3 +239,16 @@ def test_failed_bootstrap_releases_duckdb_tables(db, monkeypatch):
     with pytest.raises(RuntimeError, match="test failure"):
         model.fit()
     assert db.list_tables() == ["data"]
+
+
+@pytest.mark.parametrize(
+    "cls", [dr.DuckRegression, dr.DBRegression, dr.DuckDML, dr.DBDML]
+)
+def test_single_draw_cannot_estimate_covariance(db, cls):
+    db.create_table("panel", _panel())
+    if cls in (dr.DuckDML, dr.DBDML):
+        model = cls(None, "panel", "y", "x", ["u"], 3, n_bootstraps=1, connection=db)
+    else:
+        model = cls(None, "panel", "y ~ x", None, 3, n_bootstraps=1, connection=db)
+    with pytest.raises(ValueError, match="at least two draws"):
+        model.fit()

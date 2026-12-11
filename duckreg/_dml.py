@@ -60,6 +60,8 @@ class _CompressedDML:
 
     def bootstrap(self):
         """Resample strata by their multiplicities, keeping their moments fixed."""
+        if self.n_bootstraps < 2:
+            raise ValueError("Bootstrapping requires at least two draws")
         # GROUP BY has no guaranteed order. Associate each RNG position with
         # the same stratum regardless of the backend's scan order.
         ordered = self.df_compressed.sort_values(self.discrete_covars)

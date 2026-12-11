@@ -126,10 +126,11 @@ def _coefficient_draws(
             try:
                 data = model.backend.execute(cells, limit=None)
             finally:
-                # Ibis registers the in-memory weights as a DuckDB view. A
-                # caller-owned connection can otherwise retain every batch.
+                # Ibis leaves each batch registered on these in-process backends.
                 if local:
                     model.backend.con.unregister(weights.get_name())
+                elif model.conn.backend_name == "datafusion":
+                    model.backend.drop_table(weights.get_name(), force=True)
             for _, draw in data.groupby("draw", sort=True):
                 n = draw["n"].to_numpy(dtype=float)
                 X = draw[design].to_numpy(dtype=float)
