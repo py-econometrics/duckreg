@@ -9,13 +9,14 @@ relational operations.
 
 from __future__ import annotations
 
-from typing import Any, Union
+from typing import Any
 
 import ibis
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+from ._dml import _CompressedDML
 from .duckreg import DuckReg, _add_outcome_means, _linear_data, wls
 from .estimators import (
     _CanonicalGLM,
@@ -24,10 +25,6 @@ from .estimators import (
     _multinomial_vcov,
     _weighted_poisson_irls,
 )
-
-
-def _as_list(value: str | list[str]) -> list[str]:
-    return [value] if isinstance(value, str) else list(value)
 
 
 def _pow2(expr):
@@ -179,30 +176,8 @@ class DBRegression(DBReg):
         return {"point_estimate": self.point_estimate}
 
 
-class DBDML(DBReg):
+class DBDML(_CompressedDML, DBReg):
     """Compressed leave-one-out DML partialling estimator using Ibis."""
-
-    def __init__(
-        self,
-        db_name: str | None,
-        table_name: str,
-        outcome_var: str,
-        treatment_var: Union[str, list[str]],
-        discrete_covars: list[str],
-        seed: int,
-        n_bootstraps: int = 200,
-        **kwargs,
-    ):
-        super().__init__(db_name, table_name, seed, n_bootstraps, **kwargs)
-        self.outcome_var = outcome_var
-        self.treatment_vars = _as_list(treatment_var)
-        self.discrete_covars = list(discrete_covars)
-
-    def prepare_data(self):
-        pass
-
-    def collect_data(self):
-        pass
 
     def compression_expr(self):
         t = self.table_expr()
@@ -220,44 +195,6 @@ class DBDML(DBReg):
     def compress_data(self):
         self.compression = self.compression_expr()
         self.df_compressed = self.execute_expr(self.compression)
-
-    def _calculate_beta_from_compressed(self, data: pd.DataFrame) -> np.ndarray:
-        if data.empty:
-            return np.full(len(self.treatment_vars), np.nan)
-        df = data
-        n_treat = len(self.treatment_vars)
-        n_g = df["n_g"].values
-        weight = n_g / (n_g - 1) ** 2
-        s_x = np.stack([df[f"sum_{x}"] for x in self.treatment_vars], axis=1)
-        s_y = df["sum_y"].values.reshape(-1, 1)
-        s_xx = np.zeros((len(df), n_treat, n_treat))
-        for i, x1 in enumerate(self.treatment_vars):
-            for j, x2 in enumerate(self.treatment_vars):
-                col = f"sum_{x1}_{x2}" if j >= i else f"sum_{x2}_{x1}"
-                s_xx[:, i, j] = df[col]
-        s_xy = np.zeros((len(df), n_treat, 1))
-        for i, x in enumerate(self.treatment_vars):
-            s_xy[:, i, 0] = df[f"sum_{self.outcome_var}_{x}"]
-        w = weight.reshape(-1, 1, 1)
-        n = n_g.reshape(-1, 1, 1)
-        xty = (w * (n * s_xy - s_x.reshape(len(df), n_treat, 1) * s_y.reshape(len(df), 1, 1))).sum(axis=0)
-        xtx = (w * (n * s_xx - np.einsum("bi,bj->bij", s_x, s_x))).sum(axis=0)
-        try:
-            return np.linalg.solve(xtx, xty).flatten()
-        except np.linalg.LinAlgError:
-            return np.full(n_treat, np.nan)
-
-    def estimate(self):
-        return self._calculate_beta_from_compressed(self.df_compressed)
-
-    def bootstrap(self):
-        n_groups = len(self.df_compressed)
-        boot_coefs = np.zeros((self.n_bootstraps, len(self.treatment_vars)))
-        for b in tqdm(range(self.n_bootstraps), desc="Bootstrapping"):
-            idx = self.rng.choice(n_groups, size=n_groups, replace=True)
-            boot_coefs[b, :] = self._calculate_beta_from_compressed(self.df_compressed.iloc[idx])
-        vcov = np.cov(boot_coefs, rowvar=False)
-        return np.expand_dims(vcov, axis=0) if vcov.ndim == 0 else vcov
 
 
 class DBMundlak(DBReg):

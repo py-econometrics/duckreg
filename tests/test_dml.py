@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg.estimators import DuckDML
+from duckreg import DBDML, DuckDML
 from tests.utils import create_duckdb_database
 
 
@@ -37,13 +37,14 @@ def generate_data_multivariate(n, n_towns, n_days, true_betas, seed=None):
     return df
 
 
+@pytest.mark.parametrize("estimator", [DuckDML, DBDML])
 @pytest.mark.parametrize(
     ("treatments", "true_betas"),
     [("X1", [1.5, 0.0]), (["X1", "X2"], [1.5, -0.8])],
 )
-def test_dml(tmp_path, treatments, true_betas):
+def test_dml(tmp_path, treatments, true_betas, estimator):
     df = generate_data_multivariate(10_000, 50, 20, true_betas, seed=42)
-    model = DuckDML(
+    model = estimator(
         db_name=create_duckdb_database(df, tmp_path / "dml.db"),
         table_name="data",
         outcome_var="Y",
@@ -57,4 +58,33 @@ def test_dml(tmp_path, treatments, true_betas):
     expected = true_betas[:1] if isinstance(treatments, str) else true_betas
     np.testing.assert_allclose(result["point_estimate"], expected, atol=0.2)
     assert np.isfinite(result["standard_error"]).all()
-    assert len(result["standard_error"]) == len(expected)
+    assert result["standard_error"].shape == (len(expected),)
+    assert model.vcov.shape == (len(expected), len(expected))
+
+
+@pytest.mark.parametrize("estimator", [DuckDML, DBDML])
+def test_dml_bootstrap_matches_resampling_individual_strata(tmp_path, estimator):
+    df = generate_data_multivariate(96, 6, 2, [1.5, -0.8], seed=8)
+    model = estimator(
+        create_duckdb_database(df, tmp_path / "resample.db"),
+        "data",
+        "Y",
+        ["X1", "X2"],
+        ["town_id"],
+        4,
+        n_bootstraps=12,
+    )
+    model.fit()
+
+    # Use exactly the database's group order when replaying the draws.
+    residuals = []
+    for town in model.df_compressed["town_id"]:
+        rows = df.loc[df["town_id"] == town, ["X1", "X2", "Y"]].to_numpy()
+        residuals.append((rows - rows.mean(axis=0)) * len(rows) / (len(rows) - 1))
+    estimates = []
+    rng = np.random.default_rng(4)
+    for _ in range(model.n_bootstraps):
+        sampled = rng.choice(len(residuals), size=len(residuals), replace=True)
+        draw = np.vstack([residuals[i] for i in sampled])
+        estimates.append(np.linalg.lstsq(draw[:, :2], draw[:, 2], rcond=None)[0])
+    np.testing.assert_allclose(model.vcov, np.cov(np.array(estimates).T), atol=1e-12)
