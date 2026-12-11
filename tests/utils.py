@@ -1,7 +1,6 @@
-import os
+import duckdb
 import numpy as np
 import pandas as pd
-import duckdb
 
 
 # Generate sample data
@@ -17,14 +16,9 @@ def generate_sample_data(N=10_000_000, seed=42):
     return df
 
 
-def create_duckdb_database(df, db_name="test_dataset.db", table="data"):
-    db_path = os.path.abspath(db_name)
-    conn = duckdb.connect(db_path)
-    try:
-        conn.execute(f"DROP TABLE IF EXISTS {table}")
-        conn.execute(f"CREATE TABLE {table} AS SELECT * FROM df")
-        result = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-        print(f"Created table '{table}' with {result[0]} rows in database: {db_path}")
-    finally:
-        conn.close()
-    return db_path
+def create_duckdb_database(df, db_name):
+    """Create a fresh database in the test's temporary directory."""
+    with duckdb.connect(str(db_name)) as con:
+        con.register("sample_data", df)
+        con.execute("CREATE TABLE data AS SELECT * FROM sample_data")
+    return str(db_name)

@@ -1,80 +1,42 @@
 import numpy as np
 import pytest
-import os
+
 from duckreg.estimators import DuckRegression
-from tests.utils import generate_sample_data, create_duckdb_database
-import duckdb
+from tests.utils import create_duckdb_database, generate_sample_data
 
 
-@pytest.fixture(scope="session")
-def get_data(force_regen):
-    if force_regen:
-        return generate_sample_data(1_000_000, seed=42)
-    else:
-        return generate_sample_data(1_000_000, seed=42)
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    data = generate_sample_data(1_000_000, seed=42)
+    path = tmp_path_factory.mktemp("fitter") / "data.db"
+    return data, create_duckdb_database(data, path)
 
 
-@pytest.fixture(scope="session")
-def database(get_data, force_regen):
-    df = get_data
-    db_name = "test_dataset.db"
-    if force_regen and os.path.exists(db_name):
-        os.remove(db_name)
-    db_path = create_duckdb_database(df, db_name)
-    return db_path
-
-
-def get_numpy_coefficients(db_path, formula):
-    conn = duckdb.connect(db_path)
-    df = conn.execute("SELECT * FROM data").df()
-    conn.close()
-
-    y = df["Y"].values
-    X_cols = [x.strip() for x in formula.split("~")[1].strip().split("+")]
-    X = df[X_cols].values
-    X = np.column_stack([np.ones(X.shape[0]), X])
-
-    coeffs = np.linalg.inv(X.T @ X) @ X.T @ y
-    return coeffs[1:]
-
-
-@pytest.mark.parametrize(
-    "fml",
-    [
-        "Y ~ D",
-        "Y ~ D + f1",
-        "Y ~ D + f1 + f2",
-    ],
-)
-def test_fitters(database, fml):
-    db_path = database
-
-    m_duck = DuckRegression(
+@pytest.mark.parametrize("formula", ["Y ~ D", "Y ~ D + f1", "Y ~ D + f1 + f2"])
+def test_fitters(sample, formula):
+    data, db_path = sample
+    model = DuckRegression(
         db_name=db_path,
         table_name="data",
-        formula=fml,
+        formula=formula,
         cluster_col="",
         n_bootstraps=0,
         seed=42,
     )
-    m_duck.fit()
-    m_duck.fit_vcov()
-    # nobs
-    (
-        np.testing.assert_allclose(
-            m_duck.df_compressed["count"].sum(), 1_000_000, rtol=1e-4
-        ),
-        "Number of observations are not equal",
-    )
+    model.fit()
+    model.fit_vcov()
+    assert model.df_compressed["count"].sum() == len(data)
 
-    results = m_duck.summary()
-    compressed_coeffs, _ = (
-        results["point_estimate"][1:],
-        results["standard_error"][1:],
-    )
-    uncompressed_coeffs = get_numpy_coefficients(db_path, fml)
-    # coefs
-    (
-        np.testing.assert_allclose(compressed_coeffs, uncompressed_coeffs, rtol=1e-4),
-        f"Coefficients are not equal for formula {fml}",
+    columns = [x.strip() for x in formula.split("~")[1].split("+")]
+    X = np.column_stack([np.ones(len(data)), data[columns]])
+    y = data["Y"].to_numpy()
+    beta = np.linalg.lstsq(X, y, rcond=None)[0]
+    scores = X * (y - X @ beta)[:, None]
+    bread = np.linalg.inv(X.T @ X)
+    hc1 = len(y) / (len(y) - X.shape[1]) * bread @ (scores.T @ scores) @ bread
+
+    result = model.summary()
+    np.testing.assert_allclose(result["point_estimate"], beta, rtol=1e-7, atol=1e-10)
+    np.testing.assert_allclose(
+        result["standard_error"], np.sqrt(np.diag(hc1)), rtol=1e-7
     )
