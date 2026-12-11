@@ -1,112 +1,52 @@
-# %%
+"""Compare the same OLS model and HC1 standard errors on compressed and raw data."""
+
+from argparse import ArgumentParser
+from statistics import median
+from timeit import repeat
+
+import ibis
 import numpy as np
 import pandas as pd
-from duckreg.estimators import DuckRegression
-import duckdb
 import pyfixest as pf
-import statsmodels.formula.api as smf
-import time
-import gc
 
-# %%
-# Generate sample data
-# def generate_sample_data(N=10_000_000, seed=12345):
-#     rng = np.random.default_rng(seed)
-#     D = rng.choice([0, 1], size=(N, 1))
-#     X = rng.choice(range(20), (N, 2), True)
-#     Y = D + X @ np.array([1, 2]).reshape(2, 1) + rng.normal(size=(N, 1))
-#     Y2 = -1 * D + X @ np.array([1, 2]).reshape(2, 1) + rng.normal(size=(N, 1))
-#     df = pd.DataFrame(
-#         np.concatenate([Y, Y2, D, X], axis=1), columns=["Y", "Y2", "D", "f1", "f2"]
-#     ).assign(rowid=range(N))
-#     return df
+from duckreg import DuckRegression
 
 
-# # Function to create and populate DuckDB database
-# def create_duckdb_database(df, db_name="large_dataset.db", table="data"):
-#     conn = duckdb.connect(db_name)
-#     conn.execute(f"DROP TABLE IF EXISTS {table}")
-#     conn.execute(f"CREATE TABLE {table} AS SELECT * FROM df")
-#     conn.close()
-#     print(f"Data loaded into DuckDB database: {db_name}")
+def compare(rows):
+    rng = np.random.default_rng(12345)
+    d = rng.integers(2, size=rows)
+    f1, f2 = rng.integers(20, size=(2, rows))
+    y = d + f1 + 2 * f2 + rng.normal(size=rows)
+    data = pd.DataFrame({"Y": y, "D": d, "f1": f1, "f2": f2})
+    formula = "Y ~ D + f1 + f2"
+    db = ibis.duckdb.connect()
+
+    def compressed():
+        model = DuckRegression(
+            None, "data", formula, None, seed=42, n_bootstraps=0, connection=db
+        )
+        model.fit()
+        model.fit_vcov()
+        result = model.summary()
+        return np.column_stack([result["point_estimate"], result["standard_error"]])
+
+    def uncompressed():
+        model = pf.feols(formula, data, vcov="hetero")
+        return np.column_stack([model.coef(), model.se()])
+
+    try:
+        db.create_table("data", data)
+        # Warm up both methods and check all coefficients and standard errors.
+        np.testing.assert_allclose(compressed(), uncompressed(), rtol=1e-6, atol=1e-9)
+        print(f"OLS with HC1, {rows:,} rows, median of five fits after warmup")
+        for name, fit in [("duckreg", compressed), ("pyfixest", uncompressed)]:
+            trials = repeat(fit, repeat=5, number=1)
+            print(f"{name:<10} {1e3 * median(trials):8.2f} ms")
+    finally:
+        db.disconnect()
 
 
-# # %%
-# # Generate and save data
-# df = generate_sample_data()
-# db_name = "large_dataset.db"
-# create_duckdb_database(df, db_name)
-
-# %%
-df = duckdb.connect("large_dataset.db").execute("SELECT * FROM data").fetchdf()
-print(df.shape)
-
-
-def benchmark_duckreg_optimized():
-    """Benchmark the optimized DuckRegression implementation"""
-    gc.collect()
-    start_time = time.time()
-
-    # Import the optimized version (should use the current code in the repo)
-    from duckreg.estimators import DuckRegression
-
-    m = DuckRegression(
-        db_name="large_dataset.db",
-        table_name="data",
-        formula="Y ~ D + f1 + f2",
-        cluster_col="",
-        n_bootstraps=0,
-        seed=42,
-    )
-    m.fit()
-    m.fit_vcov()
-    results = m.summary()
-
-    end_time = time.time()
-    execution_time = end_time - start_time
-
-    restab = pd.DataFrame(
-        np.c_[results["point_estimate"], results["standard_error"]],
-        columns=["point_estimate", "standard_error"],
-    )
-
-    print(f"Optimized DuckRegression time: {execution_time:.4f} seconds")
-    return restab, execution_time
-
-
-# Run optimized benchmark
-optimized_results, optimized_time = benchmark_duckreg_optimized()
-print("\nOptimized results:")
-print(optimized_results)
-
-# Compare performance
-print(f"Optimized time: {optimized_time:.4f} seconds")
-
-# %%
-
-m_pf = pf.feols("Y ~ D | f1 + f2", df, vcov="hetero")
-m_pf.tidy()
-
-# %%
-# Pyfixest with full data takes ~ 40x longer to compute.
-
-# %%
-# %%time
-
-
-# m_smf = smf.ols("Y ~ D + C(f1) + C(f2)", df).fit(cov_type="HC1")
-# m_smf.params.loc["D"], m_smf.bse.loc["D"]
-
-# # %%
-# # The full data run in statsmodels takes around 600x longer than the compressed representation in `DuckRegression`.
-
-# # %%
-# pd.DataFrame(
-#     np.c_[
-#         np.r_[results["point_estimate"][1], results["standard_error"][1]],
-#         m_pf.tidy().iloc[0][["Estimate", "Std. Error"]].values,
-#         np.r_[m_smf.params.loc["D"], m_smf.bse.loc["D"]],
-#     ],
-#     columns=["duckreg", "pyfixest", "statsmodels"],
-#     index=["estimate", "std.error"],
-# )
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--rows", type=int, default=1_000_000)
+    compare(parser.parse_args().rows)

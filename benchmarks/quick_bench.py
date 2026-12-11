@@ -1,50 +1,42 @@
-#!/usr/bin/env python3
-import sys
-import os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+"""Profile the stages of an OLS fit on an existing DuckDB data table."""
 
-import time
-import numpy as np
-from duckreg.estimators import DuckRegression
+from argparse import ArgumentParser
+from pathlib import Path
+from time import perf_counter
 
-def quick_benchmark():
-    """Quick benchmark focusing on the compression step"""
-    print("Running quick benchmark of optimized DuckRegression...")
-    
-    start_time = time.time()
-    
-    m = DuckRegression(
-        db_name="large_dataset.db",
-        table_name="data",
-        formula="Y ~ D + f1 + f2", 
-        cluster_col="",
-        n_bootstraps=0,
-        seed=42,
-    )
-    
-    init_time = time.time()
-    print(f"Initialization: {init_time - start_time:.4f}s")
-    
-    m.prepare_data()
-    prepare_time = time.time()
-    print(f"Data preparation: {prepare_time - init_time:.4f}s")
-    
-    m.compress_data()
-    compress_time = time.time()
-    print(f"Data compression: {compress_time - prepare_time:.4f}s")
-    
-    m.point_estimate = m.estimate()
-    estimate_time = time.time()
-    print(f"Estimation: {estimate_time - compress_time:.4f}s")
-    
-    total_time = estimate_time - start_time
-    print(f"Total time: {total_time:.4f}s")
-    
-    # Print compression stats
-    print(f"Compressed data shape: {m.df_compressed.shape}")
-    print(f"Compressed query: {m.agg_query}")
-    
-    return m, total_time
+import ibis
+
+from duckreg import DuckRegression
+
+
+def quick_benchmark(database):
+    db = ibis.duckdb.connect(database, read_only=True)
+    try:
+        model = DuckRegression(
+            None,
+            "data",
+            "Y ~ D + f1 + f2",
+            None,
+            seed=42,
+            n_bootstraps=0,
+            connection=db,
+        )
+        for stage in (model.prepare_data, model.compress_data, model.estimate):
+            start = perf_counter()
+            stage()
+            print(f"{stage.__name__:<15} {perf_counter() - start:.4f} s")
+        print(
+            f"Compressed {model.df_compressed['count'].sum():,} rows "
+            f"to {len(model.df_compressed):,} cells"
+        )
+        print(model.agg_query)
+    finally:
+        db.disconnect()
+
 
 if __name__ == "__main__":
-    model, exec_time = quick_benchmark()
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "database", nargs="?", type=Path, default=Path("large_dataset.db")
+    )
+    quick_benchmark(parser.parse_args().database)
